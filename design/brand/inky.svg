@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Aniframe - Inky</title>
+  <defs>
+    <linearGradient id="ink" x1=".2" y1="0" x2=".63" y2=".93">
+      <stop stop-color="#464256"/>
+      <stop offset=".49" stop-color="#282535"/>
+      <stop offset="1" stop-color="#161422"/>
+    </linearGradient>
+    <linearGradient id="paw" x2=".2" y2="1">
+      <stop stop-color="#474356"/>
+      <stop offset="1" stop-color="#211e30"/>
+    </linearGradient>
+    <path id="spark" d="M0-75Q7-6 61 0Q7 6 0 75Q-7 6-61 0Q-7-6 0-75Z"/>
+  </defs>
+  <g transform="rotate(-6 512 502)">
+    <path fill="url(#ink)" d="M175 398Q149 267 190 119Q199 75 244 101Q346 149 408 227Q504 206 606 228Q696 143 785 122Q828 103 832 154Q846 268 812 390C928 581 859 846 507 846C148 846 65 591 175 398Z"/>
+    <path fill="#ff8393" d="M227 313Q218 250 232 168Q292 204 328 254Q267 275 227 313ZM687 260Q726 223 778 195Q780 257 762 318Q730 282 687 260Z"/>
+    <path fill="#fff9df" d="M265 467C265 298 462 301 462 467C462 637 265 637 265 467ZM551 467C551 301 748 298 748 467C748 637 551 637 551 467Z"/>
+    <g fill="#191725">
+      <ellipse cx="390" cy="458" rx="53" ry="89"/>
+      <ellipse cx="676" cy="458" rx="53" ry="89"/>
+    </g>
+    <g fill="#fff">
+      <circle cx="371" cy="416" r="18"/>
+      <circle cx="657" cy="416" r="18"/>
+    </g>
+    <path d="M469 572Q481 606 507 578Q536 606 548 572" fill="none" stroke="#fffbdf" stroke-width="17" stroke-linecap="round"/>
+    <path d="M480 534Q507 526 534 534Q541 539 514 560Q507 565 500 560Q473 539 480 534Z" fill="#ff92a1"/>
+  </g>
+  <g transform="translate(0 35) rotate(-13 512 728)">
+    <path d="M25 728L189 643H943Q1000 643 1000 702V754Q1000 813 943 813H189Z" fill="#ffe2ac" stroke="#201d2b" stroke-width="24" stroke-linejoin="round"/>
+    <path fill="#201d2b" d="M25 728L115 681Q139 728 115 775Z"/>
+    <path fill="#ff6687" d="M857 655H943Q988 655 988 702V754Q988 801 943 801H857Z"/>
+    <path fill="#ffcb28" d="M189 655H817V801H189Q218 777 189 751Q218 728 189 705Q218 680 189 655Z"/>
+    <path fill="#fff19c" d="M189 655H817V705H189Q218 680 189 655Z"/>
+    <path fill="#f58b21" d="M189 751H817V801H189Q218 777 189 751Z"/>
+    <path fill="#85f0cf" stroke="#211e2c" stroke-width="16" d="M802 650H866V806H802Z"/>
+    <g fill="url(#paw)" stroke="#181622" stroke-width="23">
+      <rect x="261" y="599" width="176" height="236" rx="88"/>
+      <rect x="579" y="599" width="176" height="236" rx="88"/>
+    </g>
+    <path d="M323 816V766M375 816V766M641 816V766M693 816V766" stroke="#181622" stroke-linecap="round" stroke-width="16"/>
+  </g>
+  <use href="#spark" fill="#fff" transform="translate(481 137) scale(.83)"/>
+  <use href="#spark" fill="#fff" transform="translate(897 316) scale(.74)"/>
+</svg>

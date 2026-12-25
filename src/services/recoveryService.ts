@@ -1,0 +1,1039 @@
+/**
+ * Production-Grade Fault-Tolerant Crash Recovery & Auto-Save System (WAL Architecture)
+ *
+ * Implements Write-Ahead Logging (WAL) with zero latency impact on stylus inking (120-240 Hz).
+ * Provides atomic checkpoints, binary framing headers, CRC32 checksums, and rapid crash recovery.
+ */
+
+import {
+  TileDelta,
+  VectorStroke,
+  LayerItem,
+  CanvasColorMode,
+  InkTimelapseMetadata,
+  AnimationTimeline,
+} from '../types/editor';
+import { PerspectiveRuler, StraightRuler } from '../types/perspective';
+import { deflateAsync } from '../utils/asyncCompression';
+import { artworkTimeTracker } from '../utils/artworkTimeTracker';
+import { isNativeCanvasActive, nativeRecoveryCheckpoint } from '../utils/nativeEngineBridge';
+import { persistedAnimationTimeline } from '../utils/animationEngine';
+import { useDocumentStore } from '../stores/useDocumentStore';
+
+export const WAL_MAGIC_BYTES = new Uint8Array([0x49, 0x4e, 0x4b, 0x57]); // 'INKW'
+export const WAL_ENTRY_STROKE_TILE_DELTA = 1;
+export const WAL_ENTRY_VECTOR_STROKE = 2;
+export const WAL_ENTRY_LAYER_MUTATION = 3;
+export const WAL_ENTRY_TIMELINE = 4; // Plain JSON; `recovery.rs` folds the newest one into the manifest
+
+export const CHECKPOINT_STROKE_THRESHOLD = 25; // Trigger checkpoint after 25-30 completed strokes
+export const CHECKPOINT_IDLE_TIMEOUT_MS = 30000; // Trigger checkpoint after 30 seconds of idle
+export const CHECKPOINT_MAX_DELAY_MS = 30000; // Agent edits never postpone a checkpoint longer than this
+
+// IEEE 802.3 standard CRC-32 lookup table
+const CRC32_TABLE = new Uint32Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let k = 0; k < 8; k++) {
+    c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  CRC32_TABLE[i] = c >>> 0;
+}
+
+/**
+ * Computes standard IEEE 802.3 CRC32 checksum for arbitrary byte arrays.
+ */
+export function computeCrc32(data: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < data.length; i++) {
+    crc = CRC32_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+export interface WalFrame {
+  entryType: number;
+  payload: Uint8Array;
+}
+
+/**
+ * Packs a WAL entry into atomic framing header:
+ * [Magic: 4 bytes (0x494E4B57 "INKW")][EntryType: 1 byte][PayloadLength: 4 bytes (u32 LE)][CRC32: 4 bytes][Payload]
+ */
+export function formatWalFrame(entryType: number, payload: Uint8Array): Uint8Array {
+  const frame = new Uint8Array(13 + payload.length);
+  const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+
+  frame[0] = 0x49; // 'I'
+  frame[1] = 0x4e; // 'N'
+  frame[2] = 0x4b; // 'K'
+  frame[3] = 0x57; // 'W'
+
+  frame[4] = entryType;
+  view.setUint32(5, payload.length, true);
+
+  const crc = computeCrc32(payload);
+  view.setUint32(9, crc, true);
+
+  frame.set(payload, 13);
+  return frame;
+}
+
+/**
+ * Parses all valid binary chunks from a WAL stream, safely discarding incomplete or corrupted trailing bytes.
+ */
+export function parseWalFrames(buffer: Uint8Array): {
+  validFrames: WalFrame[];
+  corruptedTail: boolean;
+} {
+  const validFrames: WalFrame[] = [];
+  let offset = 0;
+  const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+
+  while (offset + 13 <= buffer.length) {
+    if (
+      buffer[offset] !== 0x49 ||
+      buffer[offset + 1] !== 0x4e ||
+      buffer[offset + 2] !== 0x4b ||
+      buffer[offset + 3] !== 0x57
+    ) {
+      return { validFrames, corruptedTail: true };
+    }
+
+    const entryType = buffer[offset + 4];
+    const payloadLen = view.getUint32(offset + 5, true);
+    const expectedCrc = view.getUint32(offset + 9, true);
+
+    if (offset + 13 + payloadLen > buffer.length) {
+      // Incomplete trailing chunk from sudden crash mid-write
+      return { validFrames, corruptedTail: true };
+    }
+
+    const payload = buffer.subarray(offset + 13, offset + 13 + payloadLen);
+    const actualCrc = computeCrc32(payload);
+    if (actualCrc !== expectedCrc) {
+      // CRC32 mismatch from corrupted tail
+      return { validFrames, corruptedTail: true };
+    }
+
+    validFrames.push({ entryType, payload: new Uint8Array(payload) });
+    offset += 13 + payloadLen;
+  }
+
+  const hasRemainingBytes = offset < buffer.length;
+  return { validFrames, corruptedTail: hasRemainingBytes };
+}
+
+export interface DocumentManifest {
+  sessionId: string;
+  documentName: string;
+  width: number;
+  height: number;
+  dpi: number;
+  colorMode: CanvasColorMode;
+  layers: LayerItem[];
+  activeLayerId: string;
+  timestamp: number;
+  workTimeMs?: number;
+  timelapse?: InkTimelapseMetadata | null;
+  perspectiveRuler?: PerspectiveRuler | null;
+  straightRuler?: StraightRuler | null;
+  animationTimeline?: AnimationTimeline | null;
+}
+
+export interface CrashedSessionInfo {
+  session_id: string;
+  timestamp: number;
+  pid: number;
+  manifest_json?: string | null;
+  has_thumbnail: boolean;
+  thumbnail_data_url?: string | null;
+}
+
+export interface WalEntryData {
+  entry_type: number;
+  payload: number[] | Uint8Array;
+}
+
+export interface RecoveryReplayData {
+  session_id: string;
+  manifest_json: string;
+  base_snapshot?: number[] | Uint8Array | null;
+  wal_entries: WalEntryData[];
+}
+
+const _recoveryEncoder = new TextEncoder();
+const _recoveryDecoder = new TextDecoder();
+
+function toExactUint8Array(u8: Uint8Array): Uint8Array {
+  return u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength ? u8 : u8.slice();
+}
+
+/**
+ * Packs a checkpoint payload into a raw binary frame:
+ * `[manifestLen:u32][snapshotLen:u32][thumbLen:u32][manifestUtf8][baseSnapshot][thumbnailPng]` (LE)
+ */
+export function packRecoveryCheckpointPayload(
+  manifestJson: string,
+  baseSnapshot: Uint8Array,
+  thumbnailPng: Uint8Array
+): Uint8Array {
+  const manifestBytes = _recoveryEncoder.encode(manifestJson);
+  const total = 12 + manifestBytes.byteLength + baseSnapshot.byteLength + thumbnailPng.byteLength;
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+
+  view.setUint32(0, manifestBytes.byteLength, true);
+  view.setUint32(4, baseSnapshot.byteLength, true);
+  view.setUint32(8, thumbnailPng.byteLength, true);
+
+  let offset = 12;
+  out.set(manifestBytes, offset);
+  offset += manifestBytes.byteLength;
+  out.set(baseSnapshot, offset);
+  offset += baseSnapshot.byteLength;
+  out.set(thumbnailPng, offset);
+
+  return out;
+}
+
+/**
+ * Unpacks a binary checkpoint frame back into its components.
+ */
+export function unpackRecoveryCheckpointPayload(buffer: ArrayBuffer | Uint8Array): {
+  manifestJson: string;
+  baseSnapshot: Uint8Array;
+  thumbnailPng: Uint8Array;
+} {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (bytes.byteLength < 12) {
+    throw new Error('Truncated recovery checkpoint header');
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const manifestLen = view.getUint32(0, true);
+  const snapshotLen = view.getUint32(4, true);
+  const thumbLen = view.getUint32(8, true);
+
+  if (12 + manifestLen + snapshotLen + thumbLen !== bytes.byteLength) {
+    throw new Error('Recovery checkpoint payload size mismatch');
+  }
+
+  let offset = 12;
+  const manifestJson = _recoveryDecoder.decode(bytes.subarray(offset, offset + manifestLen));
+  offset += manifestLen;
+  const baseSnapshot = bytes.slice(offset, offset + snapshotLen);
+  offset += snapshotLen;
+  const thumbnailPng = bytes.slice(offset, offset + thumbLen);
+
+  return { manifestJson, baseSnapshot, thumbnailPng };
+}
+
+/**
+ * Encodes `RecoveryReplayData` into the binary `INKR` frame matching Rust `recovery::encode_replay_data`.
+ */
+export function encodeRecoveryReplayData(data: RecoveryReplayData): Uint8Array {
+  const sidBytes = _recoveryEncoder.encode(data.session_id);
+  const manifestBytes = _recoveryEncoder.encode(data.manifest_json);
+  const hasSnapshot = data.base_snapshot !== null && data.base_snapshot !== undefined;
+  const snapBytes = hasSnapshot
+    ? data.base_snapshot instanceof Uint8Array
+      ? data.base_snapshot
+      : new Uint8Array(data.base_snapshot!)
+    : new Uint8Array(0);
+  const walPayloads = data.wal_entries.map((e) =>
+    e.payload instanceof Uint8Array ? e.payload : new Uint8Array(e.payload)
+  );
+
+  let total = 4 + 4 + sidBytes.byteLength + 4 + manifestBytes.byteLength + 1 + 4 + snapBytes.byteLength + 4;
+  for (const p of walPayloads) {
+    total += 5 + p.byteLength;
+  }
+
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  // Magic 'INKR'
+  out[0] = 0x49;
+  out[1] = 0x4e;
+  out[2] = 0x4b;
+  out[3] = 0x52;
+
+  let offset = 4;
+  view.setUint32(offset, sidBytes.byteLength, true);
+  offset += 4;
+  out.set(sidBytes, offset);
+  offset += sidBytes.byteLength;
+
+  view.setUint32(offset, manifestBytes.byteLength, true);
+  offset += 4;
+  out.set(manifestBytes, offset);
+  offset += manifestBytes.byteLength;
+
+  out[offset++] = hasSnapshot ? 1 : 0;
+  view.setUint32(offset, snapBytes.byteLength, true);
+  offset += 4;
+  if (snapBytes.byteLength > 0) {
+    out.set(snapBytes, offset);
+    offset += snapBytes.byteLength;
+  }
+
+  view.setUint32(offset, data.wal_entries.length, true);
+  offset += 4;
+  for (let i = 0; i < data.wal_entries.length; i++) {
+    out[offset++] = data.wal_entries[i].entry_type & 0xff;
+    const p = walPayloads[i];
+    view.setUint32(offset, p.byteLength, true);
+    offset += 4;
+    out.set(p, offset);
+    offset += p.byteLength;
+  }
+
+  return out;
+}
+
+/**
+ * Decodes a binary `INKR` response returned by `recovery_load_session_data`.
+ */
+export function decodeRecoveryReplayData(buffer: ArrayBuffer | Uint8Array): RecoveryReplayData {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (
+    bytes.byteLength < 17 ||
+    bytes[0] !== 0x49 ||
+    bytes[1] !== 0x4e ||
+    bytes[2] !== 0x4b ||
+    bytes[3] !== 0x52
+  ) {
+    throw new Error('Invalid recovery replay binary frame');
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 4;
+
+  const readU32 = (): number => {
+    if (offset + 4 > bytes.byteLength) throw new Error('Truncated recovery replay frame');
+    const v = view.getUint32(offset, true);
+    offset += 4;
+    return v;
+  };
+
+  const sidLen = readU32();
+  if (offset + sidLen > bytes.byteLength) throw new Error('Truncated replay session_id');
+  const session_id = _recoveryDecoder.decode(bytes.subarray(offset, offset + sidLen));
+  offset += sidLen;
+
+  const manifestLen = readU32();
+  if (offset + manifestLen > bytes.byteLength) throw new Error('Truncated replay manifest');
+  const manifest_json = _recoveryDecoder.decode(bytes.subarray(offset, offset + manifestLen));
+  offset += manifestLen;
+
+  if (offset >= bytes.byteLength) throw new Error('Truncated replay snapshot flag');
+  const hasSnapshot = bytes[offset++] !== 0;
+
+  const snapLen = readU32();
+  if (offset + snapLen > bytes.byteLength) throw new Error('Truncated replay snapshot');
+  const base_snapshot = hasSnapshot ? bytes.subarray(offset, offset + snapLen) : null;
+  offset += snapLen;
+
+  const walCount = readU32();
+  if (walCount > Math.floor((bytes.byteLength - offset) / 5)) {
+    throw new Error('Truncated replay WAL entries');
+  }
+  const wal_entries: WalEntryData[] = new Array(walCount);
+  for (let i = 0; i < walCount; i++) {
+    if (offset >= bytes.byteLength) throw new Error('Truncated WAL entry type');
+    const entry_type = bytes[offset++];
+    const payloadLen = readU32();
+    if (offset + payloadLen > bytes.byteLength) throw new Error('Truncated WAL entry payload');
+    const payload = bytes.subarray(offset, offset + payloadLen);
+    offset += payloadLen;
+    wal_entries[i] = { entry_type, payload };
+  }
+
+  if (offset !== bytes.byteLength) {
+    throw new Error('Unexpected trailing bytes in recovery replay frame');
+  }
+
+  return {
+    session_id,
+    manifest_json,
+    base_snapshot,
+    wal_entries,
+  };
+}
+
+export function isTauriEnvironment(): boolean {
+  if (typeof window === 'undefined') return false;
+  return Boolean(
+    (window as any).__TAURI_INTERNALS__ ||
+    (window as any).__TAURI__ ||
+    (window as any).isTauri
+  );
+}
+
+const NATIVE_DRAWING_IDLE_GRACE_MS = 1500;
+const NATIVE_STROKE_SAFETY_TIMEOUT_MS = 8000;
+
+class RecoveryService {
+  private currentSessionId: string | null = null;
+  private sessionInitializedOnDisk: boolean = false;
+  private dirtySinceCheckpoint: boolean = false;
+  private dirtySeq: number = 0;
+  private strokesSinceCheckpoint: number = 0;
+  private isDrawingActive: boolean = false;
+  private nativeStrokeInProgress: boolean = false;
+  private nativeDrawingGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  private nativeStrokeSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+  private drawingActiveListeners: Set<(active: boolean) => void> = new Set();
+  private strokeInProgressListeners: Set<(inProgress: boolean) => void> = new Set();
+  private lastStrokeInProgress = false;
+  private checkpointGeneration: number = 0;
+  private idleCheckpointTimer: ReturnType<typeof setTimeout> | null = null;
+  private maxCheckpointTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopWatchingTimeline: (() => void) | null = null;
+  private journaledTimeline: string | null = null;
+  private layerMutationDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private isCheckpointing: boolean = false;
+  private walQueue: Promise<void> = Promise.resolve();
+  private invokePromise: Promise<typeof import('@tauri-apps/api/core').invoke> | null = null;
+
+  private getInvoke(): Promise<typeof import('@tauri-apps/api/core').invoke> {
+    if (!this.invokePromise) {
+      this.invokePromise = import('@tauri-apps/api/core').then((m) => m.invoke);
+    }
+    return this.invokePromise;
+  }
+
+  private stripLayerTransientFields(layers?: LayerItem[], stripVectorStrokes: boolean = false): LayerItem[] {
+    if (!layers) return [];
+    return layers.map(({ maskCanvas: _mc, maskThumbnailUrl: _mt, vectorStrokes, ...rest }) => ({
+      ...rest,
+      ...(stripVectorStrokes ? {} : vectorStrokes !== undefined ? { vectorStrokes } : {}),
+      thumbnailUrl: '',
+    }));
+  }
+
+  private manifestProvider: (() => DocumentManifest | null) | null = null;
+
+  public getCurrentSessionId(): string | null {
+    return this.currentSessionId;
+  }
+
+  /**
+   * Notifies the recovery service when the user starts or stops an active stroke
+   * so background checkpoints never contend with interactive drawing.
+   */
+  public getIsDrawingActive(): boolean {
+    return this.isDrawingActive;
+  }
+
+  /**
+   * True only while a stroke is physically in progress (pen / button down), i.e. WITHOUT the
+   * post-stroke idle grace window that `getIsDrawingActive()` includes. Live previews (Navigator)
+   * use this so they update right after pen-up instead of ~1.5 s later.
+   */
+  public isStrokeInProgress(): boolean {
+    if (this.nativeStrokeInProgress) return true;
+    // Inside the native post-stroke grace window drawing is "active" but no stroke is running.
+    return this.isDrawingActive && this.nativeDrawingGraceTimer === null;
+  }
+
+  /** Subscribes to `isStrokeInProgress()` transitions. */
+  public subscribeStrokeInProgress(listener: (inProgress: boolean) => void): () => void {
+    this.strokeInProgressListeners.add(listener);
+    return () => {
+      this.strokeInProgressListeners.delete(listener);
+    };
+  }
+
+  private emitStrokeInProgressIfChanged(): void {
+    const next = this.isStrokeInProgress();
+    if (next === this.lastStrokeInProgress) return;
+    this.lastStrokeInProgress = next;
+    for (const listener of Array.from(this.strokeInProgressListeners)) {
+      try {
+        listener(next);
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
+  }
+
+  /**
+   * Subscribes to drawing-activity transitions (`true` while actively sketching or inside the
+   * post-stroke grace window, `false` once idle) so background subsystems (Navigator preview,
+   * occluder rescans, BrushPreview GPU queue) can flush deferred work cleanly when idle.
+   */
+  public subscribeDrawingActive(listener: (active: boolean) => void): () => void {
+    this.drawingActiveListeners.add(listener);
+    return () => {
+      this.drawingActiveListeners.delete(listener);
+    };
+  }
+
+  private emitDrawingActive(active: boolean): void {
+    for (const listener of Array.from(this.drawingActiveListeners)) {
+      try {
+        listener(active);
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
+  }
+
+  private clearNativeDrawingTimers(): void {
+    if (this.nativeDrawingGraceTimer) {
+      clearTimeout(this.nativeDrawingGraceTimer);
+      this.nativeDrawingGraceTimer = null;
+    }
+    if (this.nativeStrokeSafetyTimer) {
+      clearTimeout(this.nativeStrokeSafetyTimer);
+      this.nativeStrokeSafetyTimer = null;
+    }
+  }
+
+  public setDrawingActive(active: boolean): void {
+    const prev = this.isDrawingActive;
+    if (!active) {
+      this.nativeStrokeInProgress = false;
+      this.clearNativeDrawingTimers();
+    }
+    this.isDrawingActive = active;
+    if (prev !== active) {
+      artworkTimeTracker.setDrawingActive(active);
+      this.emitDrawingActive(active);
+    }
+    if (active) {
+      if (this.idleCheckpointTimer) {
+        clearTimeout(this.idleCheckpointTimer);
+        this.idleCheckpointTimer = null;
+      }
+    } else if (this.dirtySinceCheckpoint && this.currentSessionId && isTauriEnvironment()) {
+      if (this.strokesSinceCheckpoint >= CHECKPOINT_STROKE_THRESHOLD) {
+        this.strokesSinceCheckpoint = 0;
+        void this.triggerCheckpoint(this.currentSessionId);
+      } else {
+        this.resetIdleCheckpointTimer(this.currentSessionId);
+      }
+    }
+    this.emitStrokeInProgressIfChanged();
+  }
+
+  /**
+   * Marks the start or ongoing continuation of a native DX12 stroke (triggered by unoccluded
+   * pointer-down or in-contact native pointer-stat packets). Sets a safety timeout fallback so
+   * a missed pointer-up/window-blur can never leave background tasks paused indefinitely.
+   */
+  public notifyNativeStrokeStart(safetyTimeoutMs: number = NATIVE_STROKE_SAFETY_TIMEOUT_MS): void {
+    this.nativeStrokeInProgress = true;
+    if (this.nativeDrawingGraceTimer) {
+      clearTimeout(this.nativeDrawingGraceTimer);
+      this.nativeDrawingGraceTimer = null;
+    }
+    if (this.nativeStrokeSafetyTimer) {
+      clearTimeout(this.nativeStrokeSafetyTimer);
+    }
+    this.nativeStrokeSafetyTimer = setTimeout(() => {
+      this.nativeStrokeSafetyTimer = null;
+      if (this.nativeStrokeInProgress) {
+        this.notifyNativeStrokeEnd(NATIVE_DRAWING_IDLE_GRACE_MS);
+      }
+    }, Math.max(500, safetyTimeoutMs));
+
+    if (!this.isDrawingActive) {
+      this.setDrawingActive(true);
+    }
+    this.emitStrokeInProgressIfChanged();
+  }
+
+  /**
+   * Marks pen-up / commit of a native DX12 stroke while keeping `isDrawingActive === true` for
+   * an idle grace window (`1500ms` default) so rapid hatching/sketching is never interrupted by
+   * checkpoints, timelapse readbacks, or 2-second scratch-disk walks.
+   */
+  public notifyNativeStrokeEnd(graceMs: number = NATIVE_DRAWING_IDLE_GRACE_MS): void {
+    this.nativeStrokeInProgress = false;
+    if (this.nativeStrokeSafetyTimer) {
+      clearTimeout(this.nativeStrokeSafetyTimer);
+      this.nativeStrokeSafetyTimer = null;
+    }
+    if (!this.isDrawingActive) {
+      this.setDrawingActive(true);
+    }
+    if (this.nativeDrawingGraceTimer) {
+      clearTimeout(this.nativeDrawingGraceTimer);
+    }
+    this.nativeDrawingGraceTimer = setTimeout(() => {
+      this.nativeDrawingGraceTimer = null;
+      if (!this.nativeStrokeInProgress) {
+        this.setDrawingActive(false);
+      }
+      this.emitStrokeInProgressIfChanged();
+    }, Math.max(0, graceMs));
+    this.emitStrokeInProgressIfChanged();
+  }
+
+  /**
+   * Initializes or binds an active recovery session for a document tab.
+   */
+  public async initSession(
+    sessionId: string,
+    manifestProvider: () => DocumentManifest | null,
+    _thumbnailProvider?: () => Promise<Uint8Array | null>
+  ): Promise<void> {
+    const isSameActiveSession =
+      this.currentSessionId === sessionId && this.sessionInitializedOnDisk;
+    this.currentSessionId = sessionId;
+    this.manifestProvider = manifestProvider;
+
+    if (isSameActiveSession) {
+      return;
+    }
+
+    this.checkpointGeneration++;
+    this.dirtySinceCheckpoint = false;
+    this.strokesSinceCheckpoint = 0;
+    this.sessionInitializedOnDisk = false;
+    this.clearMaxCheckpointTimer();
+
+    if (this.idleCheckpointTimer) {
+      clearTimeout(this.idleCheckpointTimer);
+      this.idleCheckpointTimer = null;
+    }
+    if (this.layerMutationDebounceTimer) {
+      clearTimeout(this.layerMutationDebounceTimer);
+      this.layerMutationDebounceTimer = null;
+    }
+
+    if (!isTauriEnvironment()) return;
+
+    try {
+      const rawManifest = manifestProvider();
+      const safeManifest = rawManifest
+        ? {
+            ...rawManifest,
+            layers: this.stripLayerTransientFields(rawManifest.layers),
+          }
+        : {};
+      const manifestJson = JSON.stringify(safeManifest);
+      const invoke = await this.getInvoke();
+      await invoke('recovery_init_session', {
+        sessionId,
+        manifestJson,
+      });
+      if (this.currentSessionId === sessionId) {
+        this.sessionInitializedOnDisk = true;
+        this.journaledTimeline = null;
+        this.stopWatchingTimeline ??= useDocumentStore.subscribe(() => this.journalTimeline());
+        this.journalTimeline();
+      }
+    } catch (err) {
+      console.warn('[RecoveryService] Failed to init session in Rust backend:', err);
+    }
+  }
+
+  /**
+   * Notifies the recovery service when a native DX12 raster stroke commits so raster-only
+   * drawing sessions trigger idle and periodic recovery checkpoints even without layer mutations.
+   */
+  public notifyNativeStrokeCommitted(sessionId?: string | null): void {
+    // Keep drawing active across rapid native sketching bursts for the idle grace window so
+    // checkpoints, timelapse captures, and scratch-disk walks never fire mid-sketching.
+    this.notifyNativeStrokeEnd();
+
+    const activeId = sessionId || this.currentSessionId;
+    if (!activeId || !isTauriEnvironment()) return;
+
+    this.dirtySinceCheckpoint = true;
+    this.dirtySeq++;
+    this.strokesSinceCheckpoint++;
+
+    if (!this.isDrawingActive && this.strokesSinceCheckpoint >= CHECKPOINT_STROKE_THRESHOLD) {
+      this.strokesSinceCheckpoint = 0;
+      void this.triggerCheckpoint(activeId);
+    } else if (!this.isDrawingActive) {
+      this.resetIdleCheckpointTimer(activeId);
+    }
+  }
+
+  /**
+   * Records an edit made without the artist's pen (an MCP agent's strokes, shapes or cel
+   * changes). Native history already holds the pixels; this only schedules a checkpoint.
+   * Unlike `notifyNativeStrokeCommitted`, it does not start the drawing grace window.
+   */
+  public notifyExternalEdit(sessionId: string): void {
+    if (!sessionId || !isTauriEnvironment()) return;
+    if (this.currentSessionId && this.currentSessionId !== sessionId) return;
+    this.dirtySinceCheckpoint = true;
+    this.dirtySeq++;
+    this.resetIdleCheckpointTimer(sessionId);
+    // The idle timer restarts on every call, so a busy agent would never reach it.
+    this.maxCheckpointTimer ??= setTimeout(() => {
+      this.maxCheckpointTimer = null;
+      void this.triggerCheckpoint(sessionId);
+    }, CHECKPOINT_MAX_DELAY_MS);
+  }
+
+  private clearMaxCheckpointTimer(): void {
+    if (this.maxCheckpointTimer) clearTimeout(this.maxCheckpointTimer);
+    this.maxCheckpointTimer = null;
+  }
+
+  /**
+   * Journals the tracked document's timeline when it changes. The checkpoint manifest is the only
+   * other copy, and it is often older than the cels it must place. The playhead alone is ignored.
+   */
+  private journalTimeline(): void {
+    const sessionId = this.currentSessionId;
+    const state = useDocumentStore.getState();
+    if (!sessionId || !this.sessionInitializedOnDisk || state.activeDocumentId !== sessionId) return;
+    const doc = state.documents.find((d) => d.id === sessionId);
+    const timeline = doc?.animation !== undefined ? doc.animation : state.animationTimeline;
+    // A drawing that never had a timeline has nothing to protect.
+    if (!timeline && this.journaledTimeline === null) return;
+    const persisted = persistedAnimationTimeline(timeline)!;
+    const key = JSON.stringify({ ...persisted, currentFrame: 0 });
+    if (key === this.journaledTimeline) return;
+    this.journaledTimeline = key;
+    const bytes = _recoveryEncoder.encode(JSON.stringify(persisted));
+    this.enqueueWalTask(() => this.dispatchWalEntryAsync(sessionId, WAL_ENTRY_TIMELINE, bytes, 'timeline'));
+  }
+
+  /**
+   * Writes a recovery checkpoint now when one is due and nothing is being drawn, e.g. when the
+   * window loses focus while an agent has been editing. Never touches the user's project file
+   * and never marks the document clean. Returns whether a checkpoint was written.
+   */
+  public async checkpointIfSafe(sessionId: string): Promise<boolean> {
+    if (!sessionId || !isTauriEnvironment()) return false;
+    if (this.currentSessionId !== sessionId) return false;
+    if (!this.dirtySinceCheckpoint || this.isDrawingActive || this.isCheckpointing) return false;
+    await this.triggerCheckpoint(sessionId);
+    return !this.dirtySinceCheckpoint;
+  }
+
+  private async dispatchWalEntryAsync(
+    sessionId: string,
+    entryType: number,
+    compressed: Uint8Array,
+    label: string
+  ): Promise<void> {
+    if (!isTauriEnvironment()) return;
+    try {
+      const invoke = await this.getInvoke();
+      const payload = toExactUint8Array(compressed);
+      await invoke('recovery_append_wal_entry', payload, {
+        headers: {
+          'x-session-id': encodeURIComponent(sessionId),
+          'x-entry-type': String(entryType),
+        },
+      });
+    } catch (err) {
+      console.warn(`[RecoveryService] Non-blocking WAL ${label} append error:`, err);
+    }
+  }
+
+  private enqueueWalTask(task: () => Promise<void>): void {
+    this.walQueue = this.walQueue
+      .then(task)
+      .catch((err) => {
+        console.warn('[RecoveryService] Background WAL task failed:', err);
+      });
+  }
+
+  /**
+   * Asynchronously appends completed vector deltas to journal.wal (raster stroke deltas are
+   * journaled directly in Rust `crates/ink-engine` with zero JS pixel IPC).
+   */
+  public logStrokeDelta(
+    sessionId: string,
+    _tileDeltas?: TileDelta[],
+    vectorDelta?: { before: VectorStroke[]; after: VectorStroke[] },
+    layerId?: string
+  ): void {
+    const activeId = sessionId || this.currentSessionId;
+    if (!activeId || !isTauriEnvironment()) return;
+
+    const gen = this.checkpointGeneration;
+
+    if (vectorDelta && Array.isArray(vectorDelta.after)) {
+      const afterStrokes = vectorDelta.after;
+      this.enqueueWalTask(async () => {
+        if (this.checkpointGeneration !== gen) return;
+        try {
+          const payloadData = {
+            layerId,
+            strokes: afterStrokes,
+          };
+          const jsonBytes = _recoveryEncoder.encode(JSON.stringify(payloadData));
+          const compressed = await deflateAsync(jsonBytes, { level: 1, transfer: true });
+          if (this.checkpointGeneration !== gen) return;
+          await this.dispatchWalEntryAsync(activeId, WAL_ENTRY_VECTOR_STROKE, compressed, 'vector');
+        } catch (err) {
+          console.warn('[RecoveryService] Error serializing vector stroke delta:', err);
+        }
+      });
+    }
+
+    this.dirtySinceCheckpoint = true;
+    this.dirtySeq++;
+    this.resetIdleCheckpointTimer(activeId);
+  }
+
+  /**
+   * Logs layer structure changes (add, delete, reorder, visibility, opacity, blendMode)
+   * with debouncing and off-main-thread compression.
+   */
+  public logLayerMutation(
+    sessionId: string,
+    mutationType: string,
+    layers: LayerItem[],
+    activeLayerId?: string
+  ): void {
+    const activeId = sessionId || this.currentSessionId;
+    if (!activeId || !isTauriEnvironment()) return;
+
+    const gen = this.checkpointGeneration;
+    const strippedLayers = this.stripLayerTransientFields(layers, true);
+
+    const flushMutation = () => {
+      this.enqueueWalTask(async () => {
+        if (this.checkpointGeneration !== gen) return;
+        try {
+          const payloadData = {
+            mutationType,
+            layers: strippedLayers,
+            activeLayerId,
+            timestamp: Date.now(),
+          };
+          const jsonBytes = _recoveryEncoder.encode(JSON.stringify(payloadData));
+          const compressed = await deflateAsync(jsonBytes, { level: 1, transfer: true });
+          if (this.checkpointGeneration !== gen) return;
+          await this.dispatchWalEntryAsync(activeId, WAL_ENTRY_LAYER_MUTATION, compressed, 'layer mutation');
+        } catch (err) {
+          console.warn('[RecoveryService] Error logging layer mutation:', err);
+        }
+      });
+    };
+
+    const isContinuous =
+      mutationType === 'opacity' ||
+      mutationType === 'set-opacity' ||
+      mutationType === 'tone' ||
+      mutationType === 'layer-color';
+
+    if (this.layerMutationDebounceTimer) {
+      clearTimeout(this.layerMutationDebounceTimer);
+    }
+    this.layerMutationDebounceTimer = setTimeout(
+      () => {
+        this.layerMutationDebounceTimer = null;
+        flushMutation();
+      },
+      isContinuous ? 300 : 120
+    );
+
+    this.dirtySinceCheckpoint = true;
+    this.dirtySeq++;
+    this.resetIdleCheckpointTimer(activeId);
+  }
+
+  private resetIdleCheckpointTimer(sessionId: string): void {
+    if (this.idleCheckpointTimer) {
+      clearTimeout(this.idleCheckpointTimer);
+      this.idleCheckpointTimer = null;
+    }
+    if (this.isDrawingActive || !isTauriEnvironment()) {
+      return;
+    }
+    this.idleCheckpointTimer = setTimeout(() => {
+      this.idleCheckpointTimer = null;
+      void this.triggerCheckpoint(sessionId);
+    }, CHECKPOINT_IDLE_TIMEOUT_MS);
+  }
+
+  /**
+   * Executes a non-blocking background native Rust checkpoint (`INKG v1` snapshot + PNG thumbnail).
+   */
+  public async triggerCheckpoint(sessionId: string): Promise<void> {
+    if (this.isCheckpointing || !isTauriEnvironment()) return;
+    const activeId = sessionId || this.currentSessionId;
+    if (!activeId || !this.dirtySinceCheckpoint) return;
+
+    if (this.isDrawingActive) {
+      return;
+    }
+
+    this.isCheckpointing = true;
+    const capturedDirtySeq = this.dirtySeq;
+    this.clearMaxCheckpointTimer();
+    if (this.idleCheckpointTimer) {
+      clearTimeout(this.idleCheckpointTimer);
+      this.idleCheckpointTimer = null;
+    }
+    if (this.layerMutationDebounceTimer) {
+      clearTimeout(this.layerMutationDebounceTimer);
+      this.layerMutationDebounceTimer = null;
+    }
+
+    try {
+      await this.walQueue;
+      if (isNativeCanvasActive()) {
+        const rawManifest = this.manifestProvider?.() || null;
+        const safeManifest = rawManifest
+          ? {
+              ...rawManifest,
+              layers: this.stripLayerTransientFields(rawManifest.layers),
+            }
+          : null;
+        const manifestJson = safeManifest ? JSON.stringify(safeManifest) : undefined;
+        await nativeRecoveryCheckpoint(activeId, activeId, manifestJson);
+        this.checkpointGeneration++;
+        this.sessionInitializedOnDisk = true;
+        this.journalTimeline();
+        if (this.dirtySeq === capturedDirtySeq) {
+          this.dirtySinceCheckpoint = false;
+        } else {
+          this.resetIdleCheckpointTimer(activeId);
+        }
+      }
+    } catch (err) {
+      console.warn('[RecoveryService] Checkpoint failed:', err);
+    } finally {
+      this.isCheckpointing = false;
+    }
+  }
+
+  /**
+   * Called upon clean document save (Ctrl+S / Save As) to remove recovery session lock and folder.
+   */
+  public async markCleanSaved(sessionId: string): Promise<void> {
+    const activeId = sessionId || this.currentSessionId;
+    if (!activeId) return;
+
+    this.checkpointGeneration++;
+    if (this.idleCheckpointTimer) {
+      clearTimeout(this.idleCheckpointTimer);
+      this.idleCheckpointTimer = null;
+    }
+    if (this.layerMutationDebounceTimer) {
+      clearTimeout(this.layerMutationDebounceTimer);
+      this.layerMutationDebounceTimer = null;
+    }
+    this.dirtySinceCheckpoint = false;
+    this.strokesSinceCheckpoint = 0;
+    this.clearMaxCheckpointTimer();
+    if (this.currentSessionId === activeId) {
+      this.sessionInitializedOnDisk = false;
+      this.journaledTimeline = null;
+    }
+
+    if (isTauriEnvironment()) {
+      try {
+        const invoke = await this.getInvoke();
+        await invoke('recovery_close_session', { sessionId: activeId });
+      } catch (err) {
+        console.warn('[RecoveryService] Failed to clean up saved recovery session:', err);
+      }
+    }
+  }
+
+  /**
+   * Called upon intentional tab closure.
+   */
+  public async closeSession(sessionId: string): Promise<void> {
+    await this.markCleanSaved(sessionId);
+    if (this.currentSessionId === sessionId) {
+      this.currentSessionId = null;
+    }
+  }
+
+  /**
+   * Scans for any crashed sessions with dead/stale PIDs.
+   */
+  public async checkForCrashedSessions(): Promise<CrashedSessionInfo[]> {
+    if (!isTauriEnvironment()) return [];
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const sessions = await invoke<CrashedSessionInfo[]>('recovery_check_crashed_sessions');
+      return sessions || [];
+    } catch (err) {
+      console.warn('[RecoveryService] Error checking crashed sessions:', err);
+      return [];
+    }
+  }
+
+  /**
+   * Discards an unrecovered crashed session directory.
+   */
+  public async discardCrashedSession(sessionId: string): Promise<void> {
+    if (!isTauriEnvironment()) return;
+    try {
+      const invoke = await this.getInvoke();
+      await invoke('recovery_close_session', { sessionId });
+    } catch (err) {
+      console.warn('[RecoveryService] Failed to discard crashed session:', err);
+    }
+  }
+
+  /**
+   * Discards multiple unrecovered crashed session directories.
+   * Returns which session IDs succeeded and which (if any) failed.
+   */
+  public async discardAllCrashedSessions(
+    sessionIds: readonly string[]
+  ): Promise<{ discardedIds: string[]; failedIds: string[] }> {
+    const uniqueIds = Array.from(new Set(sessionIds.filter(Boolean)));
+    if (uniqueIds.length === 0) {
+      return { discardedIds: [], failedIds: [] };
+    }
+    if (!isTauriEnvironment()) {
+      return { discardedIds: uniqueIds, failedIds: [] };
+    }
+
+    const discardedIds: string[] = [];
+    const failedIds: string[] = [];
+
+    let invoke: typeof import('@tauri-apps/api/core').invoke;
+    try {
+      invoke = await this.getInvoke();
+    } catch (err) {
+      console.warn('[RecoveryService] Failed to load Tauri invoke for discard all:', err);
+      return { discardedIds: [], failedIds: uniqueIds };
+    }
+
+    for (const sessionId of uniqueIds) {
+      try {
+        await invoke('recovery_close_session', { sessionId });
+        discardedIds.push(sessionId);
+      } catch (err) {
+        console.warn(`[RecoveryService] Failed to discard crashed session "${sessionId}":`, err);
+        failedIds.push(sessionId);
+      }
+    }
+
+    return { discardedIds, failedIds };
+  }
+
+  /**
+   * Loads raw snapshot and parsed WAL entries for replaying a crashed session.
+   */
+  public async loadSessionData(sessionId: string): Promise<RecoveryReplayData> {
+    if (!isTauriEnvironment()) {
+      throw new Error('Recovery requires Tauri environment');
+    }
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<ArrayBuffer | Uint8Array | RecoveryReplayData>(
+      'recovery_load_session_data',
+      undefined,
+      {
+        headers: {
+          'x-session-id': encodeURIComponent(sessionId),
+        },
+      }
+    );
+    if (raw instanceof ArrayBuffer || raw instanceof Uint8Array) {
+      return decodeRecoveryReplayData(raw);
+    }
+    return raw;
+  }
+}
+
+export const recoveryService = new RecoveryService();

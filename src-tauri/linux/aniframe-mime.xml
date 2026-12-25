@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-aniframe-project">
+    <comment>Aniframe Project File</comment>
+    <glob pattern="*.ink"/>
+  </mime-type>
+  <mime-type type="application/x-aniframe-brush">
+    <comment>Aniframe Brush Preset File</comment>
+    <glob pattern="*.inkb"/>
+  </mime-type>
+</mime-info>

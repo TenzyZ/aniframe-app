@@ -1,0 +1,145 @@
+name: CI
+
+# Tests Windows and Linux on every push and pull request. Linux GPU tests
+# run headless on Mesa lavapipe (software Vulkan).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-latest, ubuntu-22.04]
+
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libssl-dev libxdo-dev \
+            patchelf pkg-config libwayland-dev \
+            libvulkan1 mesa-vulkan-drivers \
+            weston xvfb
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: '. -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # Before cargo: `tauri::generate_context!` embeds the built frontend (`dist`).
+      - name: Build frontend
+        id: build-frontend
+        run: npm run build
+
+      - name: Frontend tests
+        run: npm test
+
+      # Runs even when a frontend test fails, so one run reports both suites.
+      - name: Rust tests
+        id: rust-tests
+        if: ${{ !cancelled() && steps.build-frontend.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          # windows-latest has no GPU (only WARP): skip the tests that need a hardware DX12
+          # adapter. The list and the reasons are in .github/ci-windows-skip.txt.
+          skip_args=()
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            while IFS= read -r name || [ -n "$name" ]; do
+              name="${name%$'\r'}"
+              case "$name" in ''|'#'*) continue ;; esac
+              skip_args+=(--skip "$name")
+            done < .github/ci-windows-skip.txt
+            echo "Skipping $(( ${#skip_args[@]} / 2 )) tests that need a hardware DX12 GPU"
+          fi
+          cargo test --workspace --no-fail-fast -- "${skip_args[@]}" 2>&1 | tee cargo-test.log
+
+      # The tests that need a real display server: the Wayland canvas subsurface and the
+      # wl_shm presenter under headless Weston, the GTK overlay under Xvfb. They are
+      # `#[ignore]`d in the normal run above.
+      - name: Linux display tests (headless Weston + Xvfb)
+        id: display-tests
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.build-frontend.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          weston --backend=headless-backend.so --use-pixman --socket=wayland-ink --idle-time=0 > weston.log 2>&1 &
+          weston_pid=$!
+          for _ in $(seq 1 100); do
+            [ -S "$XDG_RUNTIME_DIR/wayland-ink" ] && break
+            sleep 0.1
+          done
+          if [ ! -S "$XDG_RUNTIME_DIR/wayland-ink" ]; then
+            echo "::error title=weston::headless Weston did not start"
+            cat weston.log
+            exit 1
+          fi
+          status=0
+          # A hung display test must fail this step, not run into the job timeout.
+          WAYLAND_DISPLAY=wayland-ink timeout -k 10 1200 cargo test -p ink-engine --lib -- --ignored \
+            cpu::present::wayland_shm::tests 2>&1 | tee -a cargo-test.log || status=1
+          WAYLAND_DISPLAY=wayland-ink timeout -k 10 600 cargo test -p aniframe --lib -- --ignored \
+            linux_host::wayland::tests 2>&1 | tee -a cargo-test.log || status=1
+          kill "$weston_pid" || true
+          timeout -k 10 600 xvfb-run -a cargo test -p aniframe --lib -- --ignored \
+            linux_host::overlay::tests 2>&1 | tee -a cargo-test.log || status=1
+          timeout -k 10 600 xvfb-run -a cargo test -p aniframe --lib -- --ignored \
+            linux_input::display_tests 2>&1 | tee -a cargo-test.log || status=1
+          exit $status
+
+      # Job logs need repository admin rights; annotations are visible to anyone, so failing
+      # tests, panics and build errors are repeated there.
+      - name: Report Rust test failures
+        if: ${{ failure() && (steps.rust-tests.outcome == 'failure' || steps.display-tests.outcome == 'failure') }}
+        shell: bash
+        run: |
+          grep -E -B2 -A6 "panicked at|^error(\[[A-Z0-9]+\])?:|^test .* FAILED$|STATUS_|didn't exit successfully|^failures:$" \
+            cargo-test.log > failures.txt || true
+          [ -s failures.txt ] || tail -c 6000 cargo-test.log > failures.txt
+          size=$(wc -c < failures.txt)
+          offset=0
+          part=1
+          while [ "$offset" -lt "$size" ] && [ "$part" -le 8 ]; do
+            chunk=$(tail -c +$((offset + 1)) failures.txt | head -c 3500 | tr -d '\r' \
+              | sed -e 's/%/%25/g' | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n/%0A/g')
+            echo "::error title=cargo test output (part $part)::$chunk"
+            offset=$((offset + 3500))
+            part=$((part + 1))
+          done

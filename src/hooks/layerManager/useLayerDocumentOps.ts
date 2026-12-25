@@ -1,0 +1,487 @@
+import { useCallback } from 'react';
+import {
+  CanvasColorMode,
+  CanvasDimensions,
+  CanvasTextureSettings,
+  LayerItem,
+  LoadedDocument,
+} from '../../types/editor';
+import { documentStore } from '../../utils/documentStore';
+import {
+  clearNativeLayer,
+  createNativeDocument,
+  mergeNativeDown,
+  mergeNativeFolder,
+  requestNativeThumbnails,
+  setNativeBackgroundColor,
+  switchNativeDocument,
+  syncNativeDocumentMeta,
+  syncNativeLayers,
+} from '../../utils/nativeEngineBridge';
+import { documentStoreActions, uiStoreActions, useDocumentStore } from '../../stores';
+import { t } from '../../i18n';
+import { computeMergeFolderLayers, isBackgroundLayerId } from './layerTreeOps';
+import { LayerCanvasRegistryApi, LayerManagerContext } from './types';
+
+function normalizeBackgroundColorValue(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed === 'transparent') return 'transparent';
+  const clean = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed;
+  if (/^[0-9a-f]{3}$/.test(clean)) {
+    return `#${clean[0]}${clean[0]}${clean[1]}${clean[1]}${clean[2]}${clean[2]}`;
+  }
+  if (/^[0-9a-f]{6}$/.test(clean)) {
+    return `#${clean}`;
+  }
+  if (/^[0-9a-f]{8}$/.test(clean)) {
+    return clean.slice(6, 8) === '00' ? 'transparent' : `#${clean.slice(0, 6)}`;
+  }
+  return null;
+}
+
+/** What flattening this folder would drop, in the artist's words. */
+function mergeLosses(folder: LayerItem, inside: LayerItem[]): string[] {
+  const all = [folder, ...inside];
+  const kept = folder.expressionColor ?? 'color';
+  const colorDocument = useDocumentStore.getState().colorMode === 'color';
+  return [
+    all.some((l) => l.toneEnabled) && t('Screentone'),
+    all.some((l) => Object.values(l.styles ?? {}).some((style) => style?.enabled)) && t('layer styles'),
+    colorDocument && inside.some((l) => (l.expressionColor ?? 'color') !== 'color' && l.expressionColor !== kept) &&
+      t('grey or monochrome display'),
+    all.some((l) => l.type === 'frame-folder') && t('panel borders and clipping'),
+  ].filter((lost): lost is string => Boolean(lost));
+}
+
+export function useLayerDocumentOps(
+  ctx: LayerManagerContext,
+  _canvasRegistry: Pick<LayerCanvasRegistryApi, 'updateLayerThumbnail'>
+) {
+  const {
+    dimensionsRef,
+    activeSessionIdRef,
+    layersSessionIdRef,
+    setLayersSessionId,
+    defaultToneFrequencyRef,
+    thumbDebounceTimersRef,
+    setLayers,
+    layersRef,
+    activeLayerId,
+    activeLayerIdRef,
+    setActiveLayerId,
+    setSelectedLayerIds,
+  } = ctx;
+
+  const clearActiveLayer = useCallback(() => {
+    const targetId = activeLayerIdRef.current || activeLayerId;
+    const docId = activeSessionIdRef.current;
+    if (!targetId || !docId) return;
+    void clearNativeLayer(docId, targetId, true).then(() => {
+      void requestNativeThumbnails(docId, [targetId]);
+    });
+  }, [activeLayerId, activeLayerIdRef, activeSessionIdRef]);
+
+  const setBackgroundColor = useCallback(
+    (layerId: string, hex: string) => {
+      const normalized = normalizeBackgroundColorValue(hex);
+      if (!normalized) return;
+      const currentLayers = layersRef.current;
+      const target = currentLayers.find((l) => l.id === layerId);
+      if (!target) return;
+      const isBg = isBackgroundLayerId(target.id);
+      if (!isBg && target.locked) return;
+
+      const docId = activeSessionIdRef.current;
+      const nextLayers = currentLayers.map((l) =>
+        l.id === layerId
+          ? {
+              ...l,
+              backgroundColor: normalized,
+              // Clear stale raster thumbnail immediately so the updated solid color swatch is visible
+              // even before the native 64x64 PNG returns (and in non-native/web environments).
+              thumbnailUrl: '',
+            }
+          : l
+      );
+      layersRef.current = nextLayers;
+      setLayers(nextLayers);
+      if (docId) {
+        documentStoreActions.markDocumentDirty(docId, true);
+        void setNativeBackgroundColor(docId, layerId, normalized, true)
+          .then((snap) => {
+            if (
+              !snap ||
+              !Array.isArray(snap.layers) ||
+              activeSessionIdRef.current !== docId ||
+              (layersSessionIdRef && layersSessionIdRef.current !== docId)
+            ) {
+              return;
+            }
+            const updatedMeta = snap.layers.find((l) => l && l.id === layerId);
+            if (!updatedMeta) return;
+            setLayers((prev) => {
+              const patched = prev.map((l) =>
+                l.id === layerId
+                  ? {
+                      ...l,
+                      backgroundColor: updatedMeta.backgroundColor ?? normalized,
+                      thumbnailUrl: updatedMeta.thumbnailUrl ?? l.thumbnailUrl,
+                    }
+                  : l
+              );
+              layersRef.current = patched;
+              return patched;
+            });
+          })
+          .catch(() => {
+            // Keep optimistic JS layer metadata on transient bridge error
+          });
+      }
+    },
+    [activeSessionIdRef, layersRef, layersSessionIdRef, setLayers]
+  );
+
+  const mergeDown = useCallback(
+    (targetLayerId?: string): { targetId: string; removedId: string } | null => {
+      const currentLayers = layersRef.current;
+      const srcId = targetLayerId || activeLayerIdRef.current || activeLayerId;
+      const srcIdx = currentLayers.findIndex((l) => l.id === srcId);
+      if (srcIdx < 0) return null;
+
+      const srcLayer = currentLayers[srcIdx];
+      if (!srcLayer || (srcLayer.type !== 'raster' && srcLayer.type !== 'vector') || srcLayer.locked) return null;
+
+      let dstIdx = -1;
+      for (let i = srcIdx + 1; i < currentLayers.length; i++) {
+        if (currentLayers[i].type === 'raster' || currentLayers[i].type === 'vector') {
+          dstIdx = i;
+          break;
+        }
+      }
+      if (dstIdx < 0) return null;
+      const dstLayer = currentLayers[dstIdx];
+      // Paint merged into a vector layer would be lost at its next redraw.
+      if (dstLayer.locked || dstLayer.type === 'vector') return null;
+
+      const nextLayers = currentLayers.filter((l) => l.id !== srcLayer.id);
+      layersRef.current = nextLayers;
+      setLayers(nextLayers);
+      setActiveLayerId(dstLayer.id);
+      setSelectedLayerIds([dstLayer.id]);
+
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void mergeNativeDown(docId, srcLayer.id).then(() => {
+          void requestNativeThumbnails(docId, [dstLayer.id]);
+        });
+      }
+      return { targetId: dstLayer.id, removedId: srcLayer.id };
+    },
+    [
+      activeLayerId,
+      activeLayerIdRef,
+      activeSessionIdRef,
+      layersRef,
+      setActiveLayerId,
+      setLayers,
+      setSelectedLayerIds,
+    ]
+  );
+
+  /** Null when the folder cannot be merged, false when the artist declined the warning. */
+  const mergeFolder = useCallback(
+    async (
+      targetFolderId?: string,
+      customMergedId?: string
+    ): Promise<{
+      mergedLayerId: string;
+      removedFolderId: string;
+      removedDescendantIds: string[];
+    } | null | false> => {
+      const folderId = targetFolderId || activeLayerIdRef.current || activeLayerId;
+      let mergePlan = computeMergeFolderLayers(layersRef.current, folderId, customMergedId);
+      if (!mergePlan) return null;
+
+      // Nothing is awaited unless something would be lost, so other callers still see the merge at once.
+      const lost = mergeLosses(mergePlan.folder, mergePlan.descendantLayers);
+      if (lost.length > 0) {
+        const askedFor = activeSessionIdRef.current;
+        const accepted = await uiStoreActions.confirmDialog({
+          title: t('Merge Folder'),
+          message: t('Merging this folder cannot keep: {list}.', { list: lost.join(', ') }),
+          confirmLabel: t('Merge Folder'),
+        });
+        if (!accepted || activeSessionIdRef.current !== askedFor) return false;
+        mergePlan = computeMergeFolderLayers(layersRef.current, folderId, mergePlan.mergedLayer.id);
+        if (!mergePlan) return null;
+      }
+
+      const { folder, descendantIds, mergedLayer, nextLayers } = mergePlan;
+
+      for (const remId of [folder.id, ...descendantIds]) {
+        const timer = thumbDebounceTimersRef.current.get(remId);
+        if (timer) {
+          clearTimeout(timer);
+          thumbDebounceTimersRef.current.delete(remId);
+        }
+      }
+
+      layersRef.current = nextLayers;
+      setLayers(nextLayers);
+      setActiveLayerId(mergedLayer.id);
+      setSelectedLayerIds([mergedLayer.id]);
+
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void mergeNativeFolder(docId, folder.id, mergedLayer.id).then(() => {
+          void requestNativeThumbnails(docId, [mergedLayer.id]);
+        });
+      }
+
+      return {
+        mergedLayerId: mergedLayer.id,
+        removedFolderId: folder.id,
+        removedDescendantIds: descendantIds,
+      };
+    },
+    [
+      activeLayerId,
+      activeLayerIdRef,
+      activeSessionIdRef,
+      layersRef,
+      setActiveLayerId,
+      setLayers,
+      setSelectedLayerIds,
+      thumbDebounceTimersRef,
+    ]
+  );
+
+  const switchDocumentSession = useCallback(
+    (
+      documentId: string,
+      nextLayers: LayerItem[],
+      nextActiveLayerId: string,
+      nextDims?: CanvasDimensions,
+      options?: { nativeAlreadySwitched?: boolean }
+    ) => {
+      for (const timer of thumbDebounceTimersRef.current.values()) {
+        clearTimeout(timer);
+      }
+      thumbDebounceTimersRef.current.clear();
+
+      documentStore.setActiveDocument(documentId) ?? documentStore.getOrCreateSession(documentId);
+      activeSessionIdRef.current = documentId;
+      setLayersSessionId?.(documentId);
+      if (nextDims) {
+        dimensionsRef.current = nextDims;
+      }
+
+      setLayers(nextLayers);
+      layersRef.current = nextLayers;
+      const resolvedActiveId =
+        nextActiveLayerId && nextLayers.some((l) => l.id === nextActiveLayerId)
+          ? nextActiveLayerId
+          : nextLayers.find((l) => l.type === 'raster')?.id || nextLayers[0]?.id || '';
+      // Tab switches that already awaited the native acknowledgement skip the duplicate switch.
+      if (!options?.nativeAlreadySwitched) {
+        void switchNativeDocument(documentId);
+      }
+      setActiveLayerId(resolvedActiveId);
+    },
+    [
+      activeSessionIdRef,
+      dimensionsRef,
+      layersRef,
+      setActiveLayerId,
+      setLayers,
+      setLayersSessionId,
+      thumbDebounceTimersRef,
+    ]
+  );
+
+  const resetToNewCanvas = useCallback(
+    (
+      _dims: CanvasDimensions,
+      backgroundColor: string = '#ffffff',
+      _mode: CanvasColorMode = 'color',
+      defaultToneFrequency: number = 60,
+      targetDocumentId?: string,
+      canvasTexture?: CanvasTextureSettings | null
+    ) => {
+      defaultToneFrequencyRef.current = Math.max(
+        20,
+        Math.min(85, Math.round(defaultToneFrequency || 60))
+      );
+      dimensionsRef.current = _dims;
+
+      for (const timer of thumbDebounceTimersRef.current.values()) {
+        clearTimeout(timer);
+      }
+      thumbDebounceTimersRef.current.clear();
+
+      const docId = targetDocumentId ?? activeSessionIdRef.current ?? `doc-${Date.now()}`;
+      documentStore.setActiveDocument(docId) ?? documentStore.getOrCreateSession(docId);
+      activeSessionIdRef.current = docId;
+      setLayersSessionId?.(docId);
+
+      const bgId = `layer-bg-${docId}`;
+      const topId = `layer-1-${docId}`;
+      const normalizedBg = normalizeBackgroundColorValue(backgroundColor) ?? '#ffffff';
+      const ready = createNativeDocument({
+        docId,
+        name: 'Untitled',
+        dimensions: _dims,
+        colorMode: _mode,
+        backgroundHex: normalizedBg,
+        defaultToneFrequency: defaultToneFrequencyRef.current,
+        canvasTexture: canvasTexture ?? null,
+      })
+        .then(async (snap) => {
+          // Seed the renderer before the first stroke on an empty animation frame.
+          const animation = useDocumentStore.getState().documents.find((d) => d.id === docId)?.animation;
+          if (snap && animation) {
+            await syncNativeDocumentMeta(docId, {
+              animationTimeline: { ...animation, isPlaying: false },
+            });
+          }
+          if (
+            !snap ||
+            !Array.isArray(snap.layers) ||
+            activeSessionIdRef.current !== docId ||
+            (layersSessionIdRef && layersSessionIdRef.current !== docId)
+          ) {
+            return false;
+          }
+          const bgMeta = snap.layers.find((l) => l && l.id === bgId);
+          if (bgMeta?.thumbnailUrl) {
+            setLayers((prev) =>
+              prev.map((l) => (l.id === bgId ? { ...l, thumbnailUrl: bgMeta.thumbnailUrl! } : l))
+            );
+          }
+          return true;
+        })
+        .catch(() => {
+          // Manual JS editing remains available, but the agent needs a native document.
+          return false;
+        });
+
+      const initialLayers: LayerItem[] = [
+        {
+          id: topId,
+          name: 'Layer 1',
+          type: 'raster',
+          visible: true,
+          opacity: 1,
+          blendMode: 'normal',
+          locked: false,
+          parentId: null,
+          thumbnailUrl: '',
+          toneFrequency: defaultToneFrequencyRef.current,
+          expressionColor:
+            _mode === 'monochrome' ? 'monochrome' : _mode === 'grayscale' ? 'gray' : 'color',
+          monoThreshold: 128,
+          monoExpressBlack: true,
+          monoExpressWhite: true,
+        },
+        {
+          id: bgId,
+          name: 'Background',
+          type: 'raster',
+          visible: true,
+          opacity: 1,
+          blendMode: 'normal',
+          locked: true,
+          parentId: null,
+          backgroundColor: normalizedBg,
+          thumbnailUrl: '',
+        },
+      ];
+
+      setLayers(initialLayers);
+      layersRef.current = initialLayers;
+      setActiveLayerId(topId);
+      return { layers: initialLayers, activeLayerId: topId, ready };
+    },
+    [
+      activeSessionIdRef,
+      defaultToneFrequencyRef,
+      dimensionsRef,
+      layersRef,
+      layersSessionIdRef,
+      setActiveLayerId,
+      setLayers,
+      setLayersSessionId,
+      thumbDebounceTimersRef,
+    ]
+  );
+
+  const clearDocument = useCallback(() => {
+    for (const timer of thumbDebounceTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    thumbDebounceTimersRef.current.clear();
+    activeSessionIdRef.current = null;
+    setLayersSessionId?.(null);
+    setLayers([]);
+    layersRef.current = [];
+    setActiveLayerId('');
+  }, [
+    activeSessionIdRef,
+    layersRef,
+    setActiveLayerId,
+    setLayers,
+    setLayersSessionId,
+    thumbDebounceTimersRef,
+  ]);
+
+  const loadDocument = useCallback(
+    (doc: LoadedDocument, targetDocumentId?: string, skipIngest: boolean = false) => {
+      for (const timer of thumbDebounceTimersRef.current.values()) {
+        clearTimeout(timer);
+      }
+      thumbDebounceTimersRef.current.clear();
+
+      dimensionsRef.current = doc.dimensions;
+      const docId = targetDocumentId ?? activeSessionIdRef.current;
+      if (docId) {
+        documentStore.setActiveDocument(docId) ?? documentStore.getOrCreateSession(docId);
+        activeSessionIdRef.current = docId;
+        setLayersSessionId?.(docId);
+      } else {
+        setLayersSessionId?.(null);
+      }
+
+      const topRaster = doc.layers.find((l) => l.type === 'raster');
+      const initialActiveId = topRaster ? topRaster.id : doc.layers[0]?.id || '';
+      if (!skipIngest && docId) {
+        void syncNativeLayers(docId, doc.layers, initialActiveId || null).catch(() => {});
+      }
+
+      setLayers(doc.layers);
+      layersRef.current = doc.layers;
+      setActiveLayerId(initialActiveId);
+    },
+    [
+      activeSessionIdRef,
+      dimensionsRef,
+      layersRef,
+      setActiveLayerId,
+      setLayers,
+      setLayersSessionId,
+      thumbDebounceTimersRef,
+    ]
+  );
+
+  return {
+    clearActiveLayer,
+    setBackgroundColor,
+    mergeDown,
+    mergeFolder,
+    switchDocumentSession,
+    resetToNewCanvas,
+    clearDocument,
+    loadDocument,
+  };
+}

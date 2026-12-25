@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Aniframe - Ribbon</title>
+  <defs>
+    <linearGradient id="graphite" x1=".22" y1="0" x2=".72" y2="1">
+      <stop stop-color="#373849"/>
+      <stop offset=".54" stop-color="#20212e"/>
+      <stop offset="1" stop-color="#10101a"/>
+    </linearGradient>
+    <linearGradient id="mint" x1=".29" y1="1" x2=".75" y2="0">
+      <stop stop-color="#12b99d"/>
+      <stop offset=".23" stop-color="#59f1cb"/>
+      <stop offset=".56" stop-color="#9bfada"/>
+      <stop offset=".87" stop-color="#16b9aa"/>
+      <stop offset="1" stop-color="#017577"/>
+    </linearGradient>
+    <linearGradient id="gold" x1=".29" y1="0" x2=".64" y2="1">
+      <stop stop-color="#fff59d"/>
+      <stop offset=".31" stop-color="#ffda42"/>
+      <stop offset=".67" stop-color="#ffac19"/>
+      <stop offset=".79" stop-color="#ec6719"/>
+      <stop offset=".95" stop-color="#ffc733"/>
+    </linearGradient>
+    <linearGradient id="rose" x1=".08" y1=".75" x2=".93" y2=".22">
+      <stop stop-color="#db244e"/>
+      <stop offset=".26" stop-color="#ff4e79"/>
+      <stop offset=".68" stop-color="#ff80a3"/>
+      <stop offset="1" stop-color="#ffd0cc"/>
+    </linearGradient>
+  </defs>
+  <rect x="30" y="30" width="964" height="964" rx="230" fill="url(#graphite)" stroke="#464653" stroke-width="4"/>
+  <path fill="#b62654" d="M586 581Q843 384 906 453C939 492 837 589 672 643Z"/>
+  <path fill="url(#mint)" d="M113 832L425 219C471 127 597 124 646 212L662 245C621 205 571 235 534 312L322 760C301 804 259 832 209 832Z"/>
+  <path fill="url(#gold)" d="M391 286L425 219C474 122 617 126 656 231L867 832H753C692 832 655 798 636 735L513 330C489 252 438 222 391 286Z"/>
+  <path fill="#181226" opacity=".23" d="M592.6 592L754.6 513L795 628Q723 673 629 712Z"/>
+  <path fill="url(#rose)" d="M112 685C309 513 580 449 821 438Q897 435 909 458C864 449 810 493 749 541C600 660 413 705 112 685Z"/>
+</svg>

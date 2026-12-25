@@ -1,0 +1,58 @@
+[package]
+name = "ink-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Decoupled native Windows wgpu (DX12) digital painting engine for Aniframe"
+license = "GPL-3.0"
+
+[dependencies]
+bytemuck = { version = "1.21", features = ["derive"] }
+crc32fast = "1.5"
+crossbeam-channel = "0.5"
+flate2 = "1.0"
+half = "2.7"
+lz4_flex = "0.11"
+parking_lot = "0.12"
+pollster = "0.4"
+rayon = "1.10"
+rtrb = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# GPU backend per OS: DX12 on Windows, Vulkan on Linux. Never enable `gles`: the brush shaders
+# need 32 sampled textures per stage (`brush::stroke_pages`), more than GLES 3.1 guarantees.
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
+# CPU compatibility backend: shows the CPU-rendered viewport through a D3D11 composition
+# swapchain on the same DirectComposition visual (D3D11 runs on every Windows 10/11 PC, VM, RDP).
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+windows-core = "0.62"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+# Same ash as wgpu-hal's Vulkan backend (Cargo.lock 0.38.0): reads adapter memory heaps.
+ash = "0.38"
+libc = "0.2"
+# CPU presenter on the host's Wayland canvas surface (`cpu::present::WaylandShmPresenter`).
+# Same versions as rfd/Tauri already lock; `dlopen` loads libwayland-client at run time, so
+# no link-time or pkg-config dependency is added.
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client = "0.31"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"] }
+libc = "0.2"

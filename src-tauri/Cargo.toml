@@ -1,0 +1,122 @@
+[package]
+name = "aniframe"
+version = "0.5.0"
+description = "Drawing and frame-by-frame animation for people and AI agents"
+authors = ["Aniframe contributors", "Sora (Ink Studio)"]
+license = "GPL-3.0"
+edition = "2021"
+default-run = "aniframe"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "tauri_app_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+ink-engine = { path = "../crates/ink-engine" }
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+rtrb = "0.4"
+# `macos-private-api` (transparent WKWebView) matches `app.macOSPrivateApi` in tauri.conf.json;
+# it changes nothing on Windows and Linux.
+tauri = { version = "2", features = ["macos-private-api"] }
+tauri-plugin-opener = "2"
+tauri-plugin-process = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Read-only, for Codex's settings (the version Tauri's build already uses).
+toml = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util", "io-std", "process"] }
+axum = { version = "0.7", features = ["ws"] }
+tower-http = { version = "0.5", features = ["cors"] }
+futures-util = "0.3"
+mime_guess = "2.0.5"
+crc32fast = "1.5"
+lz4_flex = "0.11"
+getrandom = "0.2"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+# The same crate and version Tauri resolves the app data folder with (used by the `--mcp` helper).
+dirs = "7"
+rayon = "1.10"
+flate2 = "1.0"
+rusqlite = { version = "0.44", features = ["bundled", "serialize"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.62"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Pure-Rust image codecs where Windows WIC is unavailable (JPEG encode, JPEG/WebP/BMP/GIF/ICO/TIFF decode).
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif", "ico", "tiff"] }
+
+# Linux system services. gtk/gio match the versions Tauri already links (Cargo.lock gtk 0.19.0,
+# gio 0.22.11), so no second gtk-sys (`links = "gtk-3"`) enters the build.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+gio = "0.22"
+libc = "0.2"
+# XDG Desktop Portal file dialogs: libdbus is loaded at run time, no gtk-sys, no zbus.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
+fontdb = "0.24"
+# Linux compositing host (stage 2): the versions wry/tao already pull in.
+webkit2gtk = "3.0"
+gdkwayland-sys = "0.19"
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client"] }
+
+# macOS compositing host and input. The objc2 / block2 versions are the ones wry and tao already
+# pull in (Cargo.lock), so nothing is compiled twice.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+# Native NSOpenPanel / NSSavePanel file dialogs.
+rfd = { version = "0.18", default-features = false }
+fontdb = "0.24"
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-quartz-core = "0.3"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"

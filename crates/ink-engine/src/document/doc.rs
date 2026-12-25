@@ -1,0 +1,2979 @@
+//! Single Aniframe Document owning its layer tree, sparse raster/mask tile grids,
+//! and Copy-on-Write Undo/Redo stack.
+
+use super::types::{
+    BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, DocumentId,
+    DocumentMetaSnapshot, ExpressionColor, LayerId, LayerNodeMeta, LayerPropsPatch, LayerType,
+};
+use crate::history::{
+    format_time_hms, next_history_id, unix_now_ms, AppliedHistoryChange, CanvasResizeDelta,
+    HistoryEntry, HistoryItemMeta, HistoryStack, LayerTreeMutation, SelectiveUndoOutcome,
+};
+use crate::io::compositor_cpu;
+use crate::io::png_codec;
+use crate::memory::ScratchBackend;
+use crate::tiles::{
+    convert_tile_bytes, is_raw_empty, parse_hex_rgba8, CowTileDelta, RectI32, SparseLayerGrid,
+    TileCoord, TileData, TileFormat, TileKind, BYTES_32BIT, BYTES_R16F,
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// A single layer node in the document tree combining metadata + sparse raster/mask tiles.
+#[derive(Debug, Clone)]
+pub struct LayerNode {
+    pub meta: LayerNodeMeta,
+    pub grid: SparseLayerGrid,
+}
+
+impl LayerNode {
+    pub fn new(meta: LayerNodeMeta, format: TileFormat) -> Self {
+        let mut grid = SparseLayerGrid::new(format);
+        grid.has_mask = meta.has_mask;
+        Self { meta, grid }
+    }
+
+    /// O(1) Copy-on-Write clone (duplicates metadata + shares `Arc<TileData>` tile refs).
+    pub fn clone_cow(&self, new_id: impl Into<String>, new_name: impl Into<String>) -> Self {
+        let mut meta = self.meta.clone();
+        meta.id = new_id.into();
+        meta.name = new_name.into();
+        Self {
+            meta,
+            grid: self.grid.clone_cow(),
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum CelLayerEdit {
+    Add { layer: Box<LayerNodeMeta> },
+    Duplicate { source_layer_id: LayerId, new_layer_id: LayerId, name: String },
+    Delete { layer_id: LayerId },
+}
+
+/// Complete in-memory document state inside `ink-engine`.
+#[derive(Debug)]
+pub struct Document {
+    pub id: DocumentId,
+    pub name: String,
+    pub dimensions: CanvasDimensions,
+    pub color_mode: CanvasColorMode,
+    pub default_tone_frequency: f32,
+    /// Top-to-bottom ordered layer stack matching React `layers: LayerItem[]`.
+    pub layers: Vec<LayerNode>,
+    pub active_layer_id: Option<LayerId>,
+    pub history: HistoryStack,
+    pub perspective_ruler: Option<serde_json::Value>,
+    pub straight_ruler: Option<serde_json::Value>,
+    pub animation_timeline: Option<serde_json::Value>,
+    pub timelapse: Option<serde_json::Value>,
+    /// Non-destructive canvas/paper surface texture overlay rendered above all layers (hidden from Layers).
+    pub canvas_texture: Option<CanvasTextureConfig>,
+    pub work_time_ms: u64,
+    pub preview_data_url: Option<String>,
+    /// Active sparse `R8Unorm` selection mask (and optional floating selection pixels).
+    pub selection: Option<crate::selection::SparseSelectionMask>,
+    pub dirty_for_render: bool,
+    pub last_accessed_ms: u64,
+}
+
+impl Document {
+    /// Creates a brand new blank document with `Layer 1` (empty, 0 tiles!) and `Background`
+    /// (zero-allocation `SolidColor` tiles when non-transparent).
+    pub fn new_blank(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        dimensions: CanvasDimensions,
+        color_mode: CanvasColorMode,
+        background_hex: &str,
+        default_tone_frequency: f32,
+        max_history_steps: usize,
+    ) -> Self {
+        Self::new_blank_with_texture(
+            id,
+            name,
+            dimensions,
+            color_mode,
+            background_hex,
+            default_tone_frequency,
+            None,
+            max_history_steps,
+        )
+    }
+
+    /// Creates a brand new blank document with an optional top-level canvas/paper surface texture overlay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_blank_with_texture(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        dimensions: CanvasDimensions,
+        color_mode: CanvasColorMode,
+        background_hex: &str,
+        default_tone_frequency: f32,
+        canvas_texture: Option<CanvasTextureConfig>,
+        max_history_steps: usize,
+    ) -> Self {
+        let doc_id_str = id.into();
+        let now = unix_now_ms();
+        let bg_id = format!("layer-bg-{doc_id_str}");
+        let top_id = format!("layer-1-{doc_id_str}");
+
+        let top_expr = match color_mode {
+            CanvasColorMode::Monochrome => ExpressionColor::Monochrome,
+            CanvasColorMode::Grayscale => ExpressionColor::Gray,
+            CanvasColorMode::Color => ExpressionColor::Color,
+        };
+        let top_fmt = TileFormat::Color32Bit;
+
+        let mut top_meta = LayerNodeMeta::new_raster(&top_id, "Layer 1");
+        top_meta.tone_frequency = Some(default_tone_frequency.clamp(20.0, 85.0));
+        top_meta.expression_color = Some(top_expr);
+        let top_node = LayerNode::new(top_meta, top_fmt);
+
+        let mut bg_meta = LayerNodeMeta::new_raster(&bg_id, "Background");
+        bg_meta.locked = true;
+        bg_meta.expression_color = None;
+        bg_meta.mono_threshold = None;
+        bg_meta.mono_express_black = None;
+        bg_meta.mono_express_white = None;
+        let parsed_bg = parse_hex_rgba8(background_hex);
+        bg_meta.background_color = Some(match parsed_bg {
+            Some([_, _, _, 0]) => "transparent".to_string(),
+            Some([r, g, b, _]) => format!("#{r:02x}{g:02x}{b:02x}"),
+            None => "#ffffff".to_string(),
+        });
+        let mut bg_node = LayerNode::new(bg_meta, TileFormat::Color32Bit);
+
+        if let Some(bg_rgba) = parsed_bg {
+            if bg_rgba[3] > 0 {
+                bg_node
+                    .grid
+                    .fill_solid_layer(dimensions.width, dimensions.height, bg_rgba);
+            }
+        } else {
+            bg_node
+                .grid
+                .fill_solid_layer(dimensions.width, dimensions.height, [255, 255, 255, 255]);
+        }
+
+        let mut doc = Self {
+            id: doc_id_str,
+            name: name.into(),
+            dimensions,
+            color_mode,
+            default_tone_frequency: default_tone_frequency.clamp(20.0, 85.0),
+            layers: vec![top_node, bg_node],
+            active_layer_id: Some(top_id.clone()),
+            history: HistoryStack::new(max_history_steps),
+            perspective_ruler: None,
+            straight_ruler: None,
+            animation_timeline: None,
+            timelapse: None,
+            canvas_texture: canvas_texture.and_then(|c| c.sanitized()),
+            work_time_ms: 0,
+            preview_data_url: None,
+            selection: None,
+            dirty_for_render: true,
+            last_accessed_ms: now,
+        };
+
+        // Generate tiny 64×64 PNG thumbnail for the background layer immediately
+        if let Ok(bg_thumb) = doc.generate_layer_thumbnail_data_url(&bg_id, 64, 64, None) {
+            if let Some(bg) = doc.layer_mut(&bg_id) {
+                bg.meta.thumbnail_url = Some(bg_thumb);
+            }
+        }
+        doc.history
+            .reset_with_initial("New Document", Some(top_id), String::new());
+        doc
+    }
+
+    /// Creates a document hydrated from already-assembled layers (e.g. `.ink`, `.clip`, `.psd`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_layers(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        dimensions: CanvasDimensions,
+        color_mode: CanvasColorMode,
+        layers: Vec<LayerNode>,
+        active_layer_id: Option<LayerId>,
+        max_history_steps: usize,
+    ) -> Self {
+        let now = unix_now_ms();
+        let resolved_active = active_layer_id.or_else(|| {
+            layers
+                .iter()
+                .find(|l| l.meta.layer_type == LayerType::Raster)
+                .or_else(|| layers.first())
+                .map(|l| l.meta.id.clone())
+        });
+        let mut history = HistoryStack::new(max_history_steps);
+        history.reset_with_initial("Open Document", resolved_active.clone(), String::new());
+        let mut doc = Self {
+            id: id.into(),
+            name: name.into(),
+            dimensions,
+            color_mode,
+            default_tone_frequency: 60.0,
+            layers,
+            active_layer_id: resolved_active,
+            history,
+            perspective_ruler: None,
+            straight_ruler: None,
+            animation_timeline: None,
+            timelapse: None,
+            canvas_texture: None,
+            work_time_ms: 0,
+            preview_data_url: None,
+            selection: None,
+            dirty_for_render: true,
+            last_accessed_ms: now,
+        };
+        crate::tools::vector::draw_missing_vector_pixels(&mut doc);
+        doc
+    }
+
+    /// Updates the document's non-destructive canvas/paper surface texture overlay.
+    /// Does not modify `self.layers`, so the texture remains invisible in the Layers panel.
+    pub fn set_canvas_texture(
+        &mut self,
+        next: Option<CanvasTextureConfig>,
+        record_history: bool,
+    ) -> bool {
+        self.set_canvas_texture_with_before(None, next, record_history)
+    }
+
+    /// Updates the document's canvas texture overlay, optionally supplying the pre-preview
+    /// `before_override` state when committing a live-preview modal edit without a 1-frame flash.
+    pub fn set_canvas_texture_with_before(
+        &mut self,
+        before_override: Option<Option<CanvasTextureConfig>>,
+        next: Option<CanvasTextureConfig>,
+        record_history: bool,
+    ) -> bool {
+        let sanitized = next.and_then(|c| c.sanitized());
+        let before = match before_override {
+            Some(b) => b.and_then(|c| c.sanitized()),
+            None => self.canvas_texture.clone(),
+        };
+        let state_changed = self.canvas_texture != sanitized;
+        let history_changed = before != sanitized;
+        if !state_changed && !(record_history && history_changed) {
+            return false;
+        }
+        self.canvas_texture = sanitized.clone();
+        self.dirty_for_render = true;
+
+        if record_history && history_changed {
+            let now = unix_now_ms();
+            let label = match sanitized.as_ref() {
+                Some(cfg) => format!("Canvas Texture ({})", cfg.texture_id),
+                None => "Remove Canvas Texture".to_string(),
+            };
+            let delta_val = serde_json::json!({
+                "beforeCanvasTexture": before,
+                "afterCanvasTexture": sanitized,
+            });
+            self.history.push(HistoryEntry {
+                meta: HistoryItemMeta {
+                    id: next_history_id("hist", now),
+                    action_type: "canvas-texture".to_string(),
+                    label,
+                    timestamp: now,
+                    time_formatted: format_time_hms(now),
+                    thumbnail_url: String::new(),
+                    layer_id: self.active_layer_id.clone(),
+                    undone: false,
+                },
+                tile_deltas: Vec::new(),
+                layer_tree_delta: None,
+                canvas_resize_delta: None,
+                document_state_delta: Some(delta_val),
+                peer_id: None,
+                stroke_id: None,
+                is_mask_edit: false,
+            });
+        }
+
+        true
+    }
+
+    #[inline]
+    pub fn touch(&mut self) {
+        self.last_accessed_ms = unix_now_ms();
+    }
+
+    pub fn layer(&self, layer_id: &str) -> Option<&LayerNode> {
+        self.layers.iter().find(|l| l.meta.id == layer_id)
+    }
+
+    pub fn layer_mut(&mut self, layer_id: &str) -> Option<&mut LayerNode> {
+        self.layers.iter_mut().find(|l| l.meta.id == layer_id)
+    }
+
+    pub fn layer_index(&self, layer_id: &str) -> Option<usize> {
+        self.layers.iter().position(|l| l.meta.id == layer_id)
+    }
+
+    pub fn active_layer(&self) -> Option<&LayerNode> {
+        let id = self.active_layer_id.as_deref()?;
+        self.layer(id)
+    }
+
+    pub fn is_background_layer_id(layer_id: &str) -> bool {
+        layer_id == "layer-bg" || layer_id.starts_with("layer-bg-")
+    }
+
+    /// Computes effective visibility walking up the folder parent chain.
+    pub fn is_layer_effectively_visible(&self, layer_id: &str) -> bool {
+        let mut cur_id = Some(layer_id);
+        let mut depth = 0usize;
+        while let Some(id) = cur_id {
+            if depth > 64 {
+                break;
+            }
+            depth += 1;
+            let Some(node) = self.layer(id) else {
+                break;
+            };
+            if !node.meta.visible {
+                return false;
+            }
+            cur_id = node.meta.parent_id.as_deref();
+        }
+        true
+    }
+
+    /// Computes effective opacity walking up the folder parent chain.
+    pub fn effective_opacity(&self, layer_id: &str) -> f32 {
+        let mut alpha = 1.0f32;
+        let mut cur_id = Some(layer_id);
+        let mut depth = 0usize;
+        while let Some(id) = cur_id {
+            if depth > 64 {
+                break;
+            }
+            depth += 1;
+            let Some(node) = self.layer(id) else {
+                break;
+            };
+            alpha *= node.meta.opacity.clamp(0.0, 1.0);
+            cur_id = node.meta.parent_id.as_deref();
+        }
+        alpha
+    }
+
+    /// Sets the active layer ID if valid (or clears it when `None`), marking the compositor dirty.
+    pub fn set_active_layer(&mut self, layer_id: Option<LayerId>) -> bool {
+        let next = match layer_id {
+            Some(ref id) if self.layer(id).is_some() => Some(id.clone()),
+            None => None,
+            _ => return false,
+        };
+        if self.active_layer_id == next {
+            return false;
+        }
+        self.active_layer_id = next;
+        self.dirty_for_render = true;
+        true
+    }
+
+    /// Builds a compact metadata snapshot for React (ZERO full-res pixel buffers!).
+    pub fn snapshot_meta(&self) -> DocumentMetaSnapshot {
+        DocumentMetaSnapshot {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            dimensions: self.dimensions,
+            color_mode: self.color_mode,
+            default_tone_frequency: self.default_tone_frequency,
+            layers: self.layers.iter().map(|l| l.meta.clone()).collect(),
+            active_layer_id: self.active_layer_id.clone(),
+            history: self.history.snapshot(),
+            preview_data_url: self.preview_data_url.clone(),
+            perspective_ruler: self.perspective_ruler.clone(),
+            straight_ruler: self.straight_ruler.clone(),
+            animation_timeline: self.animation_timeline.clone(),
+            timelapse: self.timelapse.clone(),
+            canvas_texture: self.canvas_texture.clone(),
+            work_time_ms: self.work_time_ms,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tree_history(
+        &mut self,
+        action_type: &str,
+        label: impl Into<String>,
+        target_layer_id: Option<LayerId>,
+        before_layers: Vec<LayerNodeMeta>,
+        before_active: Option<LayerId>,
+        before_grids: Vec<(LayerId, SparseLayerGrid)>,
+        after_grids: Vec<(LayerId, SparseLayerGrid)>,
+        tile_deltas: Vec<CowTileDelta>,
+        coalesce_key: Option<String>,
+    ) {
+        let now = unix_now_ms();
+        let after_layers: Vec<LayerNodeMeta> = self.layers.iter().map(|l| l.meta.clone()).collect();
+        let after_active = self.active_layer_id.clone();
+        self.history.push(HistoryEntry {
+            meta: HistoryItemMeta {
+                id: next_history_id("hist", now),
+                action_type: action_type.to_string(),
+                label: label.into(),
+                timestamp: now,
+                time_formatted: format_time_hms(now),
+                thumbnail_url: target_layer_id
+                    .as_deref()
+                    .and_then(|id| self.layer(id))
+                    .and_then(|l| l.meta.thumbnail_url.clone())
+                    .unwrap_or_default(),
+                layer_id: target_layer_id,
+                undone: false,
+            },
+            tile_deltas,
+            layer_tree_delta: Some(LayerTreeMutation {
+                before_layers,
+                after_layers,
+                before_active_layer_id: before_active,
+                after_active_layer_id: after_active,
+                before_grids,
+                after_grids,
+                coalesce_key,
+            }),
+            canvas_resize_delta: None,
+            document_state_delta: None,
+            peer_id: None,
+            stroke_id: None,
+            is_mask_edit: false,
+        });
+    }
+
+    /// Adds a new layer (raster, folder, frame-folder, vector, text, balloon, adjustment)
+    /// and records an atomic CoW undo step.
+    pub fn add_layer(
+        &mut self,
+        layer_meta: LayerNodeMeta,
+        insert_index: Option<usize>,
+        select_new: bool,
+        record_history: bool,
+    ) -> LayerNodeMeta {
+        let before_layers: Vec<LayerNodeMeta> =
+            self.layers.iter().map(|l| l.meta.clone()).collect();
+        let before_active = self.active_layer_id.clone();
+
+        let fmt = TileFormat::Color32Bit;
+        let id = layer_meta.id.clone();
+        let node = LayerNode::new(layer_meta.clone(), fmt);
+
+        let idx = insert_index
+            .unwrap_or_else(|| {
+                self.active_layer_id
+                    .as_deref()
+                    .and_then(|aid| self.layer_index(aid))
+                    .unwrap_or(0)
+            })
+            .min(self.layers.len());
+
+        if let Some(existing_idx) = self.layer_index(&id) {
+            self.layers[existing_idx].meta = layer_meta.clone();
+        } else {
+            self.layers.insert(idx, node);
+        }
+
+        if select_new {
+            self.active_layer_id = Some(id.clone());
+        }
+        self.dirty_for_render = true;
+
+        if record_history {
+            self.record_tree_history(
+                "layer",
+                format!("Add {}", layer_meta.name),
+                Some(id),
+                before_layers,
+                before_active,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            );
+        }
+        layer_meta
+    }
+
+    /// Deletes a layer (and any descendant layers if it is a folder), retaining O(1) CoW grid
+    /// snapshots in history so Undo restores every pixel instantaneously.
+    pub fn delete_layer(&mut self, layer_id: &str, record_history: bool) -> Result<Vec<LayerId>, String> {
+        let Some(_) = self.layer_index(layer_id) else {
+            return Err(format!("Layer not found: {layer_id}"));
+        };
+        let before_layers: Vec<LayerNodeMeta> =
+            self.layers.iter().map(|l| l.meta.clone()).collect();
+        let before_active = self.active_layer_id.clone();
+
+        let to_remove = self.collect_subtree_ids(layer_id);
+        let remove_set: HashSet<&str> = to_remove.iter().map(|s| s.as_str()).collect();
+        let mut removed_grids = Vec::new();
+        for l in &self.layers {
+            if remove_set.contains(l.meta.id.as_str()) {
+                removed_grids.push((l.meta.id.clone(), l.grid.clone_cow()));
+            }
+        }
+        let target_name = self
+            .layer(layer_id)
+            .map(|l| l.meta.name.clone())
+            .unwrap_or_else(|| "Layer".to_string());
+
+        self.layers.retain(|l| !remove_set.contains(l.meta.id.as_str()));
+
+        if self
+            .active_layer_id
+            .as_deref()
+            .map(|aid| remove_set.contains(aid))
+            .unwrap_or(true)
+        {
+            self.active_layer_id = self
+                .layers
+                .iter()
+                .find(|l| l.meta.layer_type == LayerType::Raster)
+                .or_else(|| self.layers.first())
+                .map(|l| l.meta.id.clone());
+        }
+        self.dirty_for_render = true;
+
+        if record_history {
+            self.record_tree_history(
+                "layer",
+                format!("Delete {target_name}"),
+                self.active_layer_id.clone(),
+                before_layers,
+                before_active,
+                removed_grids,
+                Vec::new(),
+                Vec::new(),
+                None,
+            );
+        }
+        Ok(to_remove)
+    }
+
+    /// O(1) Copy-on-Write layer duplication (untouched tiles share `Arc<TileData>`!).
+    pub fn duplicate_layer(
+        &mut self,
+        src_layer_id: &str,
+        new_layer_id: impl Into<String>,
+        record_history: bool,
+    ) -> Result<LayerNodeMeta, String> {
+        self.duplicate_layer_named(src_layer_id, new_layer_id.into(), None, record_history)
+    }
+
+    fn duplicate_layer_named(
+        &mut self,
+        src_layer_id: &str,
+        new_id: LayerId,
+        name: Option<String>,
+        record_history: bool,
+    ) -> Result<LayerNodeMeta, String> {
+        let Some(idx) = self.layer_index(src_layer_id) else {
+            return Err(format!("Source layer not found: {src_layer_id}"));
+        };
+        let before_layers: Vec<LayerNodeMeta> =
+            self.layers.iter().map(|l| l.meta.clone()).collect();
+        let before_active = self.active_layer_id.clone();
+
+        let new_name = name.unwrap_or_else(|| format!("{} Copy", self.layers[idx].meta.name));
+        let cloned = self.layers[idx].clone_cow(new_id.clone(), new_name);
+        let after_grid = (new_id.clone(), cloned.grid.clone_cow());
+        let cloned_meta = cloned.meta.clone();
+
+        self.layers.insert(idx, cloned);
+        self.active_layer_id = Some(new_id.clone());
+        self.dirty_for_render = true;
+
+        if record_history {
+            self.record_tree_history(
+                "layer",
+                format!("Duplicate {}", cloned_meta.name),
+                Some(new_id),
+                before_layers,
+                before_active,
+                Vec::new(),
+                vec![after_grid],
+                Vec::new(),
+                None,
+            );
+        }
+        Ok(cloned_meta)
+    }
+
+    /// Apply a cel's layer and exposure together under the same document write lock.
+    pub fn edit_animation_cel(
+        &mut self,
+        edit: CelLayerEdit,
+        label: String,
+        before: Option<serde_json::Value>,
+        after: serde_json::Value,
+    ) -> Result<(), String> {
+        match edit {
+            CelLayerEdit::Add { layer } => {
+                self.add_layer(*layer, Some(0), true, true);
+            }
+            CelLayerEdit::Duplicate { source_layer_id, new_layer_id, name } => {
+                self.duplicate_layer_named(&source_layer_id, new_layer_id, Some(name), true)?;
+            }
+            CelLayerEdit::Delete { layer_id } => {
+                self.delete_layer(&layer_id, true)?;
+            }
+        }
+
+        self.finish_cel_history(label, before, after);
+        Ok(())
+    }
+
+    /// The renderer can create a cel before React receives the pen-down event.
+    pub fn add_auto_cel(&mut self, mut layer: LayerNodeMeta, frame: u32) -> LayerNodeMeta {
+        let track = self.active_extra_track();
+        let (index, parent) = self.cel_placement(track, frame);
+        layer.parent_id = parent.or(layer.parent_id);
+        let added = self.add_layer(layer, Some(index), true, true);
+        if let Some(mut before) = self.animation_timeline.clone() {
+            if before["cels"].is_object() && before["disabled"] != true {
+                before["currentFrame"] = frame.into();
+                let mut after = before.clone();
+                let cels = match track {
+                    Some(i) => &mut after["tracks"][i]["cels"],
+                    None => &mut after["cels"],
+                };
+                cels[frame.to_string()] = added.id.clone().into();
+                self.finish_cel_history(format!("Add {}", added.name), Some(before), after);
+            }
+        }
+        added
+    }
+
+    /// The extra animation track the artist works in, as an index into `tracks`. None is the main
+    /// track, whose drawings are the timeline's own `cels`.
+    fn active_extra_track(&self) -> Option<usize> {
+        let timeline = self.animation_timeline.as_ref()?;
+        let active = timeline["activeTrackId"].as_str()?;
+        timeline["tracks"].as_array()?.iter().position(|t| t["id"] == active && t["cels"].is_object())
+    }
+
+    /// Where a new drawing goes in the layer list, and in which folder. With one track that is the
+    /// top. With more it is right above the nearest drawing of its own track, or above the tracks
+    /// before it for a track's first drawing, so that a later face never covers an earlier mouth.
+    fn cel_placement(&self, track: Option<usize>, frame: u32) -> (usize, Option<LayerId>) {
+        let tracks = self.animation_timeline.as_ref().and_then(|t| t["tracks"].as_array());
+        let Some(tracks) = tracks.filter(|t| !t.is_empty()) else {
+            return (0, None);
+        };
+        let main = &self.animation_timeline.as_ref().expect("has tracks")["cels"];
+        let own = track.map_or(main, |i| &tracks[i]["cels"]);
+        let position = |id: &str| self.layers.iter().position(|l| l.meta.id == id);
+        let drawings = |cels: &serde_json::Value| -> Vec<(u32, usize)> {
+            cels.as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(at, id)| Some((at.parse().ok()?, position(id.as_str()?)?)))
+                .collect()
+        };
+        let nearest = drawings(own).into_iter().min_by_key(|(at, index)| (at.abs_diff(frame), *index));
+        let below = || {
+            let earlier = track.map_or(0, |i| i + 1);
+            std::iter::once(main)
+                .chain(tracks.iter().map(|t| &t["cels"]))
+                .take(earlier)
+                .flat_map(drawings)
+                .map(|(_, index)| index)
+                .min()
+        };
+        if let Some(index) = nearest.map(|(_, index)| index).or_else(below) {
+            return (index, self.layers[index].meta.parent_id.clone());
+        }
+        // All lower tracks are empty. Stay below any drawings already made on upper tracks.
+        let last_above = tracks.iter()
+            .skip(track.map_or(0, |i| i + 1))
+            .flat_map(|t| drawings(&t["cels"]))
+            .map(|(_, index)| index)
+            .max();
+        match last_above {
+            Some(index) => (index + 1, self.layers[index].meta.parent_id.clone()),
+            None => (0, None),
+        }
+    }
+
+    fn finish_cel_history(
+        &mut self,
+        label: String,
+        before: Option<serde_json::Value>,
+        after: serde_json::Value,
+    ) {
+        // Each successful operation above pushes one non-coalescing tree entry, including
+        // the CoW grids needed to undo deletion or redo duplication. No second history push.
+        let entry = self.history.entries_mut().last_mut().expect("recorded cel layer edit");
+        entry.meta.action_type = "animation".into();
+        entry.meta.label = label;
+        entry.document_state_delta = Some(serde_json::json!({
+            "beforeAnimationTimeline": before,
+            "afterAnimationTimeline": after,
+        }));
+        self.animation_timeline = Some(after);
+    }
+
+    /// Applies a partial property update (opacity, visibility, blend mode, clipping, screentone,
+    /// layer color, expression color, mask flags, etc.) with optional slider `coalesce_key`.
+    pub fn update_layer_props(
+        &mut self,
+        layer_id: &str,
+        patch: LayerPropsPatch,
+        _scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<LayerNodeMeta, String> {
+        let before_layers: Vec<LayerNodeMeta> =
+            self.layers.iter().map(|l| l.meta.clone()).collect();
+        let before_active = self.active_layer_id.clone();
+
+        let Some(node) = self.layer_mut(layer_id) else {
+            return Err(format!("Layer not found: {layer_id}"));
+        };
+
+        let tile_deltas = Vec::new();
+        let mut visual_changed = false;
+
+        if let Some(name) = patch.name {
+            node.meta.name = name;
+        }
+        if let Some(v) = patch.visible {
+            node.meta.visible = v;
+            visual_changed = true;
+        }
+        if let Some(op) = patch.opacity {
+            node.meta.opacity = op.clamp(0.0, 1.0);
+            visual_changed = true;
+        }
+        if let Some(bm) = patch.blend_mode {
+            node.meta.blend_mode = bm;
+            visual_changed = true;
+        }
+        if let Some(l) = patch.locked {
+            node.meta.locked = l;
+        }
+        if let Some(al) = patch.alpha_locked {
+            node.meta.alpha_locked = Some(al);
+        }
+        if let Some(cl) = patch.clipped {
+            node.meta.clipped = Some(cl);
+            visual_changed = true;
+        }
+        if let Some(col) = patch.collapsed {
+            node.meta.collapsed = Some(col);
+        }
+        if let Some(pid) = patch.parent_id {
+            node.meta.parent_id = pid;
+            visual_changed = true;
+        }
+        if let Some(r) = patch.is_reference {
+            node.meta.is_reference = Some(r);
+        }
+        if let Some(lbl) = patch.color_label {
+            node.meta.color_label = Some(lbl);
+        }
+        if let Some(v) = patch.is_tone_layer {
+            node.meta.is_tone_layer = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_enabled {
+            node.meta.tone_enabled = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_frequency {
+            node.meta.tone_frequency = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_angle {
+            node.meta.tone_angle = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_dot_shape {
+            node.meta.tone_dot_shape = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_density {
+            node.meta.tone_density = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_density_type {
+            node.meta.tone_density_type = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_noise_size {
+            node.meta.tone_noise_size = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_noise_factor {
+            node.meta.tone_noise_factor = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_offset_x {
+            node.meta.tone_offset_x = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_offset_y {
+            node.meta.tone_offset_y = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_texture_id {
+            node.meta.tone_texture_id = if v.trim().is_empty() { None } else { Some(v) };
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_texture_scale {
+            node.meta.tone_texture_scale = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_texture_mix {
+            node.meta.tone_texture_mix = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_texture_invert {
+            node.meta.tone_texture_invert = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_reflect_opacity {
+            node.meta.tone_reflect_opacity = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.layer_color_enabled {
+            node.meta.layer_color_enabled = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.layer_color {
+            node.meta.layer_color = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.layer_sub_color {
+            node.meta.layer_sub_color = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.mono_threshold {
+            node.meta.mono_threshold = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.mono_express_black {
+            node.meta.mono_express_black = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.mono_express_white {
+            node.meta.mono_express_white = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.mask_enabled {
+            node.meta.mask_enabled = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.mask_linked {
+            node.meta.mask_linked = Some(v);
+        }
+        if let Some(v) = patch.adjustment_data {
+            node.meta.adjustment_data = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.styles {
+            node.meta.styles = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.comic_frames {
+            node.meta.comic_frames = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.text_data {
+            node.meta.text_data = Some(v);
+            visual_changed = true;
+        }
+        if let Some(light) = patch.impasto_light {
+            node.meta.impasto_light = Some(light);
+            visual_changed = true;
+        }
+        let before_grids = Vec::new();
+        let after_grids = Vec::new();
+        if let Some(expr) = patch.expression_color {
+            // Keep raster tiles in lossless Color32Bit RGBA8 and evaluate expression_color
+            // non-destructively on the GPU (matching CSP so switching Gray/Monochrome never
+            // destroys black ink, white ink, or anti-aliased alpha until explicitly baked).
+            node.meta.expression_color = Some(expr);
+            visual_changed = true;
+        }
+
+        let updated_meta = node.meta.clone();
+        if visual_changed {
+            self.dirty_for_render = true;
+        }
+
+        if patch.record_history.unwrap_or(true) {
+            let label = patch
+                .history_label
+                .unwrap_or_else(|| format!("Update {}", updated_meta.name));
+            self.record_tree_history(
+                "layer",
+                label,
+                Some(layer_id.to_string()),
+                before_layers,
+                before_active,
+                before_grids,
+                after_grids,
+                tile_deltas,
+                patch.coalesce_key,
+            );
+        }
+
+        Ok(updated_meta)
+    }
+
+    /// Reorders layers (and optionally updates `parent_id`s) to match `ordered_ids`.
+    pub fn reorder_layers(
+        &mut self,
+        ordered_ids: &[LayerId],
+        parent_overrides: Option<&HashMap<LayerId, Option<LayerId>>>,
+        record_history: bool,
+    ) -> Result<(), String> {
+        let before_layers: Vec<LayerNodeMeta> =
+            self.layers.iter().map(|l| l.meta.clone()).collect();
+        let before_active = self.active_layer_id.clone();
+
+        let mut by_id: HashMap<LayerId, LayerNode> = self
+            .layers
+            .drain(..)
+            .map(|l| (l.meta.id.clone(), l))
+            .collect();
+
+        let mut reordered = Vec::with_capacity(by_id.len());
+        for id in ordered_ids {
+            if let Some(mut node) = by_id.remove(id) {
+                if let Some(overrides) = parent_overrides {
+                    if let Some(new_parent) = overrides.get(id) {
+                        node.meta.parent_id = new_parent.clone();
+                    }
+                }
+                reordered.push(node);
+            }
+        }
+        // Preserve any remaining layers not mentioned in ordered_ids safely at the end
+        for (_, node) in by_id {
+            reordered.push(node);
+        }
+        self.layers = reordered;
+        self.dirty_for_render = true;
+
+        if record_history {
+            self.record_tree_history(
+                "layer",
+                "Reorder Layers",
+                self.active_layer_id.clone(),
+                before_layers,
+                before_active,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    /// Synchronizes full layer metadata list from React (preserving existing Rust `SparseLayerGrid`
+    /// tile stores for every matching layer ID!). Used when complex React tree ops (grouping,
+    /// collab sync, special layer updates) mutate layer structure.
+    pub fn sync_layers_metadata(
+        &mut self,
+        incoming_layers: Vec<LayerNodeMeta>,
+        active_layer_id: Option<LayerId>,
+    ) {
+        // Only the vector commit changes strokes: React's copy of the list may be behind.
+        let strokes: HashMap<LayerId, _> = self
+            .layers
+            .iter()
+            .filter(|l| l.meta.layer_type == LayerType::Vector)
+            .map(|l| (l.meta.id.clone(), l.meta.vector_strokes.clone()))
+            .collect();
+        let mut existing_grids: HashMap<LayerId, SparseLayerGrid> = self
+            .layers
+            .drain(..)
+            .map(|l| (l.meta.id, l.grid))
+            .collect();
+
+        self.layers = incoming_layers
+            .into_iter()
+            .map(|mut meta| {
+                if meta.layer_type == LayerType::Vector {
+                    if let Some(native) = strokes.get(&meta.id) {
+                        meta.vector_strokes = native.clone();
+                    }
+                }
+                let fmt = TileFormat::Color32Bit;
+                let mut grid = existing_grids
+                    .remove(&meta.id)
+                    .unwrap_or_else(|| SparseLayerGrid::new(fmt));
+                if meta.has_mask && !grid.has_mask {
+                    grid.init_mask(255);
+                }
+                LayerNode { meta, grid }
+            })
+            .collect();
+
+        if let Some(aid) = active_layer_id {
+            self.active_layer_id = Some(aid);
+        }
+        self.dirty_for_render = true;
+    }
+
+    /// Clears a raster layer (or fills solid white for background layers) with atomic CoW undo.
+    pub fn clear_layer(&mut self, layer_id: &str, record_history: bool) -> Result<(), String> {
+        let is_bg = Self::is_background_layer_id(layer_id);
+        let dims = self.dimensions;
+        let Some(node) = self.layer_mut(layer_id) else {
+            return Err(format!("Layer not found: {layer_id}"));
+        };
+        if node.meta.locked {
+            return Err("Target layer is locked".to_string());
+        }
+        if node.meta.layer_type == LayerType::Vector {
+            let none = crate::tools::vector::VectorEdit { all: Some(Vec::new()), ..Default::default() };
+            crate::tools::vector::commit_vector_edit(self, layer_id, none, "Clear Layer", record_history, None)?;
+            return Ok(());
+        }
+        let before_snap = node.grid.snapshot_all_cow(TileKind::Raster);
+        let before_impasto_snap = node.grid.snapshot_all_cow(TileKind::ImpastoHeight);
+        if is_bg {
+            node.grid
+                .fill_solid_layer(dims.width, dims.height, [255, 255, 255, 255]);
+            node.meta.background_color = Some("#ffffff".to_string());
+        } else {
+            node.grid.clear_raster();
+        }
+        let mut deltas = node
+            .grid
+            .diff_from_full_snapshot(layer_id, TileKind::Raster, &before_snap);
+        deltas.extend(node.grid.diff_from_full_snapshot(
+            layer_id,
+            TileKind::ImpastoHeight,
+            &before_impasto_snap,
+        ));
+        self.dirty_for_render = true;
+
+        if record_history && !deltas.is_empty() {
+            let now = unix_now_ms();
+            self.history.push(HistoryEntry {
+                meta: HistoryItemMeta {
+                    id: next_history_id("hist", now),
+                    action_type: "clear".to_string(),
+                    label: "Clear Layer".to_string(),
+                    timestamp: now,
+                    time_formatted: format_time_hms(now),
+                    thumbnail_url: String::new(),
+                    layer_id: Some(layer_id.to_string()),
+                    undone: false,
+                },
+                tile_deltas: deltas,
+                layer_tree_delta: None,
+                canvas_resize_delta: None,
+                document_state_delta: None,
+                peer_id: None,
+                stroke_id: None,
+                is_mask_edit: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// Quickly fills the document's Background layer with a solid color (or transparent),
+    /// even while the Background layer remains locked, recording atomic CoW undo history
+    /// and refreshing the layer's thumbnail immediately.
+    pub fn set_background_color(
+        &mut self,
+        layer_id: &str,
+        hex: &str,
+        record_history: bool,
+    ) -> Result<String, String> {
+        let is_bg = Self::is_background_layer_id(layer_id);
+        let dims = self.dimensions;
+        let Some(rgba) = parse_hex_rgba8(hex) else {
+            return Err(format!("Invalid background color: {hex}"));
+        };
+        let normalized_hex = if rgba[3] == 0 {
+            "transparent".to_string()
+        } else {
+            format!("#{:02x}{:02x}{:02x}", rgba[0], rgba[1], rgba[2])
+        };
+
+        let before_layers: Vec<LayerNodeMeta> =
+            self.layers.iter().map(|l| l.meta.clone()).collect();
+        let before_active = self.active_layer_id.clone();
+
+        let (before_grid, after_grid) = {
+            let Some(node) = self.layer_mut(layer_id) else {
+                return Err(format!("Layer not found: {layer_id}"));
+            };
+            if !is_bg && node.meta.locked {
+                return Err("Target layer is locked".to_string());
+            }
+            if !node.meta.layer_type.has_tiles() {
+                return Err("Target layer does not support solid fill".to_string());
+            }
+
+            let before_grid = (layer_id.to_string(), node.grid.clone_cow());
+            if rgba[3] == 0 {
+                node.grid.clear_raster();
+            } else {
+                node.grid.fill_solid_layer(
+                    dims.width,
+                    dims.height,
+                    [rgba[0], rgba[1], rgba[2], 255],
+                );
+            }
+            node.grid.impasto_tiles.clear();
+            node.meta.background_color = Some(normalized_hex.clone());
+            let after_grid = (layer_id.to_string(), node.grid.clone_cow());
+            (before_grid, after_grid)
+        };
+
+        self.dirty_for_render = true;
+
+        if let Ok(thumb) = self.generate_layer_thumbnail_data_url(layer_id, 64, 64, None) {
+            if let Some(node) = self.layer_mut(layer_id) {
+                node.meta.thumbnail_url = Some(thumb);
+            }
+        }
+
+        if record_history {
+            self.record_tree_history(
+                "fill",
+                "Background Color",
+                Some(layer_id.to_string()),
+                before_layers,
+                before_active,
+                vec![before_grid],
+                vec![after_grid],
+                Vec::new(),
+                Some(format!("bg-color:{layer_id}")),
+            );
+        }
+
+        Ok(normalized_hex)
+    }
+
+    /// Attaches a non-destructive 8-bit layer mask (zero tiles allocated for default reveal-all!).
+    pub fn add_layer_mask(
+        &mut self,
+        layer_id: &str,
+        default_value: u8,
+        record_history: bool,
+    ) -> Result<LayerNodeMeta, String> {
+        let before_layers: Vec<LayerNodeMeta> =
+            self.layers.iter().map(|l| l.meta.clone()).collect();
+        let before_active = self.active_layer_id.clone();
+
+        let Some(node) = self.layer_mut(layer_id) else {
+            return Err(format!("Layer not found: {layer_id}"));
+        };
+        let before_grid = (layer_id.to_string(), node.grid.clone_cow());
+        node.grid.init_mask(default_value);
+        node.meta.has_mask = true;
+        node.meta.mask_enabled = Some(true);
+        node.meta.mask_linked = Some(true);
+        node.meta.mask_version = Some(node.grid.mask_version);
+        let after_grid = (layer_id.to_string(), node.grid.clone_cow());
+        let updated = node.meta.clone();
+        self.dirty_for_render = true;
+
+        if record_history {
+            self.record_tree_history(
+                "layer",
+                "Add Layer Mask",
+                Some(layer_id.to_string()),
+                before_layers,
+                before_active,
+                vec![before_grid],
+                vec![after_grid],
+                Vec::new(),
+                None,
+            );
+        }
+        Ok(updated)
+    }
+
+    /// Removes (or permanently applies) a layer's non-destructive 8-bit mask.
+    pub fn remove_layer_mask(
+        &mut self,
+        layer_id: &str,
+        apply_to_raster: bool,
+        record_history: bool,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<LayerNodeMeta, String> {
+        let before_layers: Vec<LayerNodeMeta> =
+            self.layers.iter().map(|l| l.meta.clone()).collect();
+        let before_active = self.active_layer_id.clone();
+        let dims = self.dimensions;
+
+        let Some(node) = self.layer_mut(layer_id) else {
+            return Err(format!("Layer not found: {layer_id}"));
+        };
+        let before_grid = (layer_id.to_string(), node.grid.clone_cow());
+
+        if apply_to_raster && node.grid.has_mask {
+            let mut rgba = node.grid.read_rgba8_rect(
+                RectI32::new(0, 0, dims.width, dims.height),
+                false,
+                scratch,
+            )?;
+            let mask = node.grid.read_mask8_rect(
+                RectI32::new(0, 0, dims.width, dims.height),
+                scratch,
+            )?;
+            for (px, &m) in rgba.chunks_exact_mut(4).zip(mask.iter()) {
+                px[3] = ((u32::from(px[3]) * u32::from(m) + 127) / 255) as u8;
+            }
+            let thresh = node.meta.mono_threshold.unwrap_or(128);
+            node.grid.write_rgba8_rect(
+                &rgba,
+                RectI32::new(0, 0, dims.width, dims.height),
+                thresh,
+                scratch,
+            )?;
+        }
+
+        node.grid.remove_mask();
+        node.meta.has_mask = false;
+        node.meta.mask_enabled = None;
+        node.meta.mask_linked = None;
+        node.meta.mask_thumbnail_url = None;
+        let after_grid = (layer_id.to_string(), node.grid.clone_cow());
+        let updated = node.meta.clone();
+        self.dirty_for_render = true;
+
+        if record_history {
+            self.record_tree_history(
+                "layer",
+                if apply_to_raster {
+                    "Apply Layer Mask"
+                } else {
+                    "Delete Layer Mask"
+                },
+                Some(layer_id.to_string()),
+                before_layers,
+                before_active,
+                vec![before_grid],
+                vec![after_grid],
+                Vec::new(),
+                None,
+            );
+        }
+        Ok(updated)
+    }
+
+    fn write_rgba8_tile_to_grid(
+        grid: &mut SparseLayerGrid,
+        coord: TileCoord,
+        rgba8: Vec<u8>,
+        mono_threshold: u8,
+    ) {
+        let raw = if grid.format == TileFormat::Color32Bit {
+            rgba8
+        } else {
+            convert_tile_bytes(
+                &rgba8,
+                TileFormat::Color32Bit,
+                grid.format,
+                mono_threshold,
+                false,
+            )
+        };
+        if is_raw_empty(grid.format, &raw) {
+            grid.remove_tile(coord);
+        } else {
+            grid.set_tile(
+                coord,
+                Arc::new(TileData::from_raw_auto_compact(
+                    grid.format,
+                    TileKind::Raster,
+                    raw,
+                )),
+            );
+        }
+    }
+
+    fn write_impasto_tile_to_grid(grid: &mut SparseLayerGrid, coord: TileCoord, r16f: Vec<u8>) {
+        if is_raw_empty(TileFormat::Height16Float, &r16f) {
+            grid.remove_impasto_tile(coord);
+        } else {
+            grid.set_impasto_tile(
+                coord,
+                Arc::new(TileData::from_raw_auto_compact(
+                    TileFormat::Height16Float,
+                    TileKind::ImpastoHeight,
+                    r16f,
+                )),
+            );
+        }
+    }
+
+    /// Merges `src_layer_id` down onto the nearest raster layer below it in Rust using
+    /// sparse tile-chunked compositing (zero full-canvas RGBA8 allocation), preserving
+    /// clipping masks, layer masks, layer color tint, adjustment layers, and impasto heightfields,
+    /// while recording atomic CoW undo deltas for both removed and destination layers.
+    pub fn merge_down(
+        &mut self,
+        src_layer_id: &str,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<(LayerId, LayerId), String> {
+        let Some(src_idx) = self.layer_index(src_layer_id) else {
+            return Err(format!("Layer not found: {src_layer_id}"));
+        };
+        let src_type = self.layers[src_idx].meta.layer_type;
+        if (!matches!(src_type, LayerType::Raster | LayerType::Adjustment | LayerType::Vector))
+            || self.layers[src_idx].meta.locked
+        {
+            return Err("Source layer cannot be merged down".to_string());
+        }
+        let dst_idx = ((src_idx + 1)..self.layers.len())
+            .find(|&i| matches!(self.layers[i].meta.layer_type, LayerType::Raster | LayerType::Vector))
+            .ok_or_else(|| "No raster layer below to merge into".to_string())?;
+        crate::tools::vector::refuse_vector_pixels(&self.layers[dst_idx].meta)?;
+        if self.layers[dst_idx].meta.locked {
+            return Err("Destination layer is locked".to_string());
+        }
+
+        let before_layers: Vec<LayerNodeMeta> =
+            self.layers.iter().map(|l| l.meta.clone()).collect();
+        let before_active = self.active_layer_id.clone();
+
+        let src_id = self.layers[src_idx].meta.id.clone();
+        let dst_id = self.layers[dst_idx].meta.id.clone();
+        let src_before_grid = (src_id.clone(), self.layers[src_idx].grid.clone_cow());
+        let dst_before_raster = self.layers[dst_idx].grid.snapshot_all_cow(TileKind::Raster);
+        let dst_before_impasto = self.layers[dst_idx]
+            .grid
+            .snapshot_all_cow(TileKind::ImpastoHeight);
+
+        let src_visible = self.layers[src_idx].meta.visible;
+        let src_opacity = self.layers[src_idx].meta.opacity.clamp(0.0, 1.0);
+        let blend_mode = self.layers[src_idx].meta.blend_mode;
+        let dst_thresh = self.layers[dst_idx].meta.mono_threshold.unwrap_or(128);
+
+        if src_visible && src_opacity > 0.001 {
+            if src_type == LayerType::Adjustment {
+                if let Some(adj) =
+                    compositor_cpu::CompiledAdjustment::from_meta(&self.layers[src_idx].meta)
+                {
+                    let dst_coords: Vec<TileCoord> =
+                        self.layers[dst_idx].grid.tiles.keys().copied().collect();
+                    for coord in dst_coords {
+                        let Some(mut dst_rgba) = compositor_cpu::read_layer_tile_rgba8(
+                            &self.layers[dst_idx],
+                            coord,
+                            scratch,
+                        )?
+                        else {
+                            continue;
+                        };
+                        let mask = compositor_cpu::read_layer_mask_tile_8bit(
+                            &self.layers[src_idx],
+                            coord,
+                            scratch,
+                        )?;
+                        adj.apply_to_tile(
+                            &mut dst_rgba,
+                            src_opacity,
+                            blend_mode,
+                            mask.as_deref(),
+                            None,
+                        );
+                        Self::write_rgba8_tile_to_grid(
+                            &mut self.layers[dst_idx].grid,
+                            coord,
+                            dst_rgba,
+                            dst_thresh,
+                        );
+                    }
+                }
+            } else if !self.layers[src_idx].grid.tiles.is_empty()
+                || !self.layers[src_idx].grid.impasto_tiles.is_empty()
+            {
+                let clip_to_dst = self.layers[src_idx].meta.clipped.unwrap_or(false)
+                    && !self.layers[dst_idx].meta.clipped.unwrap_or(false);
+                let src_tint = compositor_cpu::extract_layer_tint(&self.layers[src_idx]);
+                let src_impasto_light = self.layers[src_idx].meta.impasto_light;
+                let src_has_impasto = !self.layers[src_idx].grid.impasto_tiles.is_empty();
+
+                let mut candidate_coords: HashSet<TileCoord> = self.layers[src_idx]
+                    .grid
+                    .tiles
+                    .keys()
+                    .copied()
+                    .collect();
+                candidate_coords.extend(self.layers[src_idx].grid.impasto_tiles.keys().copied());
+
+                for coord in candidate_coords {
+                    if clip_to_dst && !self.layers[dst_idx].grid.tiles.contains_key(&coord) {
+                        continue;
+                    }
+                    let mut src_rgba = compositor_cpu::read_layer_tile_rgba8(
+                        &self.layers[src_idx],
+                        coord,
+                        scratch,
+                    )?;
+                    let mut dst_rgba = compositor_cpu::read_layer_tile_rgba8(
+                        &self.layers[dst_idx],
+                        coord,
+                        scratch,
+                    )?
+                    .unwrap_or_else(|| vec![0u8; BYTES_32BIT]);
+
+                    if let Some(ref mut s) = src_rgba {
+                        if let Some(tint) = src_tint {
+                            compositor_cpu::apply_layer_color_tint_tile(s, tint);
+                        }
+                        if let Some(mask) = compositor_cpu::read_layer_mask_tile_8bit(
+                            &self.layers[src_idx],
+                            coord,
+                            scratch,
+                        )? {
+                            for (px, &m) in s.as_chunks_mut::<4>().0.iter_mut().zip(mask.iter()) {
+                                px[3] = ((u32::from(px[3]) * u32::from(m) + 127) / 255) as u8;
+                            }
+                        }
+                        if clip_to_dst {
+                            // True Porter-Duff source-atop: preserves semi-transparent dst alpha
+                            // without bloating alpha or washing out clipped RGB (matching GPU compositor).
+                            compositor_cpu::blend_rgba8_atop(
+                                &mut dst_rgba,
+                                s,
+                                src_opacity,
+                                blend_mode,
+                            );
+                            // Modulate s[3] by dst alpha AFTER color blending so clipped-out
+                            // impasto heightfield pixels stay 0 without corrupting color blend!
+                            for (spx, dpx) in s
+                                .as_chunks_mut::<4>()
+                                .0
+                                .iter_mut()
+                                .zip(dst_rgba.as_chunks::<4>().0.iter())
+                            {
+                                spx[3] = ((u32::from(spx[3]) * u32::from(dpx[3]) + 127) / 255) as u8;
+                            }
+                        } else {
+                            compositor_cpu::blend_rgba8_over(
+                                &mut dst_rgba,
+                                s,
+                                src_opacity,
+                                blend_mode,
+                            );
+                        }
+                        Self::write_rgba8_tile_to_grid(
+                            &mut self.layers[dst_idx].grid,
+                            coord,
+                            dst_rgba,
+                            dst_thresh,
+                        );
+                    }
+
+                    if let Some(src_imp) = compositor_cpu::read_layer_impasto_tile_r16f(
+                        &self.layers[src_idx],
+                        coord,
+                        scratch,
+                    )? {
+                        let mut dst_imp = compositor_cpu::read_layer_impasto_tile_r16f(
+                            &self.layers[dst_idx],
+                            coord,
+                            scratch,
+                        )?
+                        .unwrap_or_else(|| vec![0u8; BYTES_R16F]);
+                        compositor_cpu::blend_impasto_height_tile(
+                            &mut dst_imp,
+                            &src_imp,
+                            src_rgba.as_deref(),
+                            src_opacity,
+                        );
+                        Self::write_impasto_tile_to_grid(
+                            &mut self.layers[dst_idx].grid,
+                            coord,
+                            dst_imp,
+                        );
+                    }
+                }
+
+                if src_has_impasto
+                    && self.layers[dst_idx].meta.impasto_light.is_none()
+                    && src_impasto_light.is_some()
+                {
+                    self.layers[dst_idx].meta.impasto_light = src_impasto_light;
+                }
+            }
+        }
+
+        let mut dst_deltas = self.layers[dst_idx].grid.diff_from_full_snapshot(
+            &dst_id,
+            TileKind::Raster,
+            &dst_before_raster,
+        );
+        dst_deltas.extend(self.layers[dst_idx].grid.diff_from_full_snapshot(
+            &dst_id,
+            TileKind::ImpastoHeight,
+            &dst_before_impasto,
+        ));
+
+        self.layers.remove(src_idx);
+        self.active_layer_id = Some(dst_id.clone());
+        self.dirty_for_render = true;
+
+        self.record_tree_history(
+            "layer",
+            "Merge Down",
+            Some(dst_id.clone()),
+            before_layers,
+            before_active,
+            vec![src_before_grid],
+            Vec::new(),
+            dst_deltas,
+            None,
+        );
+        Ok((dst_id, src_id))
+    }
+
+    /// Flattens a folder layer and all of its descendants into a single raster layer in-place
+    /// using sparse tile-chunked compositing (zero full-canvas RGBA8 allocation), preserving
+    /// clipping masks, layer masks, nested subfolder masks, layer color tint, adjustment layers,
+    /// and impasto heightfields with an atomic CoW undo step.
+    pub fn merge_folder(
+        &mut self,
+        folder_id: &str,
+        new_layer_id: impl Into<LayerId>,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<LayerNodeMeta, String> {
+        let Some(folder_idx) = self.layer_index(folder_id) else {
+            return Err(format!("Folder not found: {folder_id}"));
+        };
+        if !matches!(
+            self.layers[folder_idx].meta.layer_type,
+            LayerType::Folder | LayerType::FrameFolder
+        ) {
+            return Err(format!("Layer {folder_id} is not a folder"));
+        }
+
+        let before_layers: Vec<LayerNodeMeta> =
+            self.layers.iter().map(|l| l.meta.clone()).collect();
+        let before_active = self.active_layer_id.clone();
+
+        // Collect folder + all recursive descendants
+        let mut to_remove = HashSet::new();
+        to_remove.insert(folder_id.to_string());
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for l in &self.layers {
+                if !to_remove.contains(&l.meta.id) {
+                    if let Some(ref pid) = l.meta.parent_id {
+                        if to_remove.contains(pid) {
+                            to_remove.insert(l.meta.id.clone());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let folder_meta = self.layers[folder_idx].meta.clone();
+
+        struct MergeChildPlan {
+            layer_idx: usize,
+            sub_opacity: f32,
+            is_adjustment: bool,
+            clipped: bool,
+            tint: Option<([u8; 4], [u8; 4])>,
+            adjustment: Option<compositor_cpu::CompiledAdjustment>,
+            ancestor_mask_indices: Vec<usize>,
+        }
+
+        // Collect visible active descendants bottom-to-top and union all populated TileCoords.
+        let mut child_plans: Vec<MergeChildPlan> = Vec::new();
+        let mut populated_coords: HashSet<TileCoord> = HashSet::new();
+        let mut merged_impasto_light = None;
+
+        for (idx, layer) in self.layers.iter().enumerate().rev() {
+            if !to_remove.contains(&layer.meta.id) || layer.meta.id == folder_id {
+                continue;
+            }
+            let is_adjustment = layer.meta.layer_type == LayerType::Adjustment;
+            if !layer.meta.layer_type.has_tiles() && !is_adjustment {
+                continue;
+            }
+            if !layer.meta.visible {
+                continue;
+            }
+            let mut sub_visible = true;
+            let mut sub_opacity = layer.meta.opacity.clamp(0.0, 1.0);
+            let mut ancestor_mask_indices = Vec::new();
+            let mut cur_parent = layer.meta.parent_id.as_deref();
+            let mut depth = 0usize;
+            while let Some(pid) = cur_parent {
+                if pid == folder_id || depth > 64 {
+                    break;
+                }
+                depth += 1;
+                if let Some(pidx) = self.layer_index(pid) {
+                    let pnode = &self.layers[pidx];
+                    if !pnode.meta.visible {
+                        sub_visible = false;
+                        break;
+                    }
+                    sub_opacity *= pnode.meta.opacity.clamp(0.0, 1.0);
+                    if pnode.grid.has_mask && pnode.meta.mask_enabled.unwrap_or(true) {
+                        ancestor_mask_indices.push(pidx);
+                    }
+                    cur_parent = pnode.meta.parent_id.as_deref();
+                } else {
+                    break;
+                }
+            }
+            if !sub_visible || sub_opacity <= 0.001 {
+                continue;
+            }
+
+            let adjustment = if is_adjustment {
+                compositor_cpu::CompiledAdjustment::from_meta(&layer.meta)
+            } else {
+                None
+            };
+            if is_adjustment && adjustment.is_none() {
+                continue;
+            }
+
+            if !is_adjustment {
+                populated_coords.extend(layer.grid.tiles.keys().copied());
+                populated_coords.extend(layer.grid.impasto_tiles.keys().copied());
+                if !layer.grid.impasto_tiles.is_empty() && layer.meta.impasto_light.is_some() {
+                    // Bottom-to-top iteration: overwrite so topmost impasto layer wins.
+                    merged_impasto_light = layer.meta.impasto_light;
+                }
+            }
+
+            child_plans.push(MergeChildPlan {
+                layer_idx: idx,
+                sub_opacity,
+                is_adjustment,
+                clipped: layer.meta.clipped.unwrap_or(false),
+                tint: compositor_cpu::extract_layer_tint(layer),
+                adjustment,
+                ancestor_mask_indices,
+            });
+        }
+
+        // Sparse tile-by-tile compositing over ONLY populated TileCoords
+        let mut new_grid = SparseLayerGrid::new(TileFormat::Color32Bit);
+        let mut sorted_coords: Vec<TileCoord> = populated_coords.into_iter().collect();
+        sorted_coords.sort();
+
+        for coord in sorted_coords {
+            let mut merged_rgba = vec![0u8; BYTES_32BIT];
+            let mut merged_impasto: Option<Vec<u8>> = None;
+
+            let read_combined_mask = |plan: &MergeChildPlan| -> Result<Option<Vec<u8>>, String> {
+                let layer = &self.layers[plan.layer_idx];
+                let mut combined_mask =
+                    compositor_cpu::read_layer_mask_tile_8bit(layer, coord, scratch)?;
+                for &anc_idx in &plan.ancestor_mask_indices {
+                    if let Some(anc_m) = compositor_cpu::read_layer_mask_tile_8bit(
+                        &self.layers[anc_idx],
+                        coord,
+                        scratch,
+                    )? {
+                        match combined_mask {
+                            Some(ref mut cur) => {
+                                for (c, &a) in cur.iter_mut().zip(anc_m.iter()) {
+                                    *c = ((u32::from(*c) * u32::from(a) + 127) / 255) as u8;
+                                }
+                            }
+                            None => combined_mask = Some(anc_m),
+                        }
+                    }
+                }
+                Ok(combined_mask)
+            };
+
+            let mut idx = 0usize;
+            while idx < child_plans.len() {
+                let plan = &child_plans[idx];
+                // Skip orphan clipped layers with no preceding unclipped base
+                if plan.clipped {
+                    idx += 1;
+                    continue;
+                }
+
+                let layer = &self.layers[plan.layer_idx];
+                let combined_mask = read_combined_mask(plan)?;
+
+                if plan.is_adjustment {
+                    if let Some(ref adj) = plan.adjustment {
+                        adj.apply_to_tile(
+                            &mut merged_rgba,
+                            plan.sub_opacity,
+                            layer.meta.blend_mode,
+                            combined_mask.as_deref(),
+                            None,
+                        );
+                    }
+                    idx += 1;
+                    continue;
+                }
+
+                // Group this unclipped base with any contiguous clipped descendants right above it
+                let mut chain_end = idx + 1;
+                while chain_end < child_plans.len() && child_plans[chain_end].clipped {
+                    chain_end += 1;
+                }
+
+                let src_rgba_opt = compositor_cpu::read_layer_tile_rgba8(layer, coord, scratch)?;
+                let Some(mut base_rgba) = src_rgba_opt else {
+                    idx = chain_end;
+                    continue;
+                };
+
+                if let Some(tint) = plan.tint {
+                    compositor_cpu::apply_layer_color_tint_tile(&mut base_rgba, tint);
+                }
+                if let Some(ref mask) = combined_mask {
+                    for (px, &m) in base_rgba.as_chunks_mut::<4>().0.iter_mut().zip(mask.iter()) {
+                        px[3] = ((u32::from(px[3]) * u32::from(m) + 127) / 255) as u8;
+                    }
+                }
+
+                if let Some(src_imp) =
+                    compositor_cpu::read_layer_impasto_tile_r16f(layer, coord, scratch)?
+                {
+                    let dst_imp = merged_impasto.get_or_insert_with(|| vec![0u8; BYTES_R16F]);
+                    compositor_cpu::blend_impasto_height_tile(
+                        dst_imp,
+                        &src_imp,
+                        Some(&base_rgba),
+                        plan.sub_opacity,
+                    );
+                }
+
+                // When clipped children follow this base, composite them onto isolated `base_rgba`
+                // with true `source-atop` (matching GPU `compositor/renderer.rs:4680`) so semi-
+                // transparent base alpha never bloats and clipped color never washes out!
+                for clip_plan in &child_plans[idx + 1..chain_end] {
+                    let clip_layer = &self.layers[clip_plan.layer_idx];
+                    let clip_mask = read_combined_mask(clip_plan)?;
+                    if clip_plan.is_adjustment {
+                        if let Some(ref adj) = clip_plan.adjustment {
+                            adj.apply_to_tile(
+                                &mut base_rgba,
+                                clip_plan.sub_opacity,
+                                clip_layer.meta.blend_mode,
+                                clip_mask.as_deref(),
+                                None,
+                            );
+                        }
+                        continue;
+                    }
+                    let Some(mut clip_rgba) =
+                        compositor_cpu::read_layer_tile_rgba8(clip_layer, coord, scratch)?
+                    else {
+                        continue;
+                    };
+                    if let Some(tint) = clip_plan.tint {
+                        compositor_cpu::apply_layer_color_tint_tile(&mut clip_rgba, tint);
+                    }
+                    if let Some(ref mask) = clip_mask {
+                        for (px, &m) in clip_rgba.as_chunks_mut::<4>().0.iter_mut().zip(mask.iter())
+                        {
+                            px[3] = ((u32::from(px[3]) * u32::from(m) + 127) / 255) as u8;
+                        }
+                    }
+                    compositor_cpu::blend_rgba8_atop(
+                        &mut base_rgba,
+                        &clip_rgba,
+                        clip_plan.sub_opacity,
+                        clip_layer.meta.blend_mode,
+                    );
+                    if let Some(src_imp) =
+                        compositor_cpu::read_layer_impasto_tile_r16f(clip_layer, coord, scratch)?
+                    {
+                        // Modulate clipped impasto by base alpha after color blending
+                        for (cpx, bpx) in clip_rgba
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(base_rgba.as_chunks::<4>().0.iter())
+                        {
+                            cpx[3] = ((u32::from(cpx[3]) * u32::from(bpx[3]) + 127) / 255) as u8;
+                        }
+                        let dst_imp = merged_impasto.get_or_insert_with(|| vec![0u8; BYTES_R16F]);
+                        compositor_cpu::blend_impasto_height_tile(
+                            dst_imp,
+                            &src_imp,
+                            Some(&clip_rgba),
+                            clip_plan.sub_opacity * plan.sub_opacity,
+                        );
+                    }
+                }
+
+                compositor_cpu::blend_rgba8_over(
+                    &mut merged_rgba,
+                    &base_rgba,
+                    plan.sub_opacity,
+                    layer.meta.blend_mode,
+                );
+                idx = chain_end;
+            }
+
+            Self::write_rgba8_tile_to_grid(&mut new_grid, coord, merged_rgba, 128);
+            if let Some(imp) = merged_impasto {
+                Self::write_impasto_tile_to_grid(&mut new_grid, coord, imp);
+            }
+        }
+
+        // Preserve folder mask if present
+        if self.layers[folder_idx].grid.has_mask {
+            new_grid.has_mask = true;
+            new_grid.mask_default_value = self.layers[folder_idx].grid.mask_default_value;
+            new_grid.mask_tiles = self.layers[folder_idx].grid.mask_tiles.clone();
+            new_grid.mask_version = self.layers[folder_idx].grid.mask_version;
+        }
+
+        let new_id = new_layer_id.into();
+        let mut new_meta = LayerNodeMeta::new_raster(new_id.clone(), folder_meta.name.clone());
+        new_meta.visible = folder_meta.visible;
+        new_meta.opacity = folder_meta.opacity;
+        new_meta.blend_mode = if folder_meta.blend_mode == BlendMode::PassThrough {
+            BlendMode::Normal
+        } else {
+            folder_meta.blend_mode
+        };
+        new_meta.clipped = folder_meta.clipped;
+        new_meta.parent_id = folder_meta.parent_id.clone();
+        new_meta.has_mask = folder_meta.has_mask;
+        new_meta.mask_enabled = folder_meta.mask_enabled;
+        new_meta.mask_linked = folder_meta.mask_linked;
+        if !new_grid.impasto_tiles.is_empty() {
+            new_meta.impasto_light = merged_impasto_light;
+        }
+
+        let mut removed_grids = Vec::new();
+        for l in &self.layers {
+            if to_remove.contains(&l.meta.id) {
+                removed_grids.push((l.meta.id.clone(), l.grid.clone_cow()));
+            }
+        }
+        let after_grid = (new_id.clone(), new_grid.clone_cow());
+        let new_node = LayerNode {
+            meta: new_meta.clone(),
+            grid: new_grid,
+        };
+
+        // Replace folder position and remove all descendants
+        let mut next_layers = Vec::with_capacity(self.layers.len() - to_remove.len() + 1);
+        for (i, l) in self.layers.drain(..).enumerate() {
+            if i == folder_idx {
+                next_layers.push(new_node.clone_cow(new_id.clone(), new_meta.name.clone()));
+            }
+            if !to_remove.contains(&l.meta.id) {
+                next_layers.push(l);
+            }
+        }
+        self.layers = next_layers;
+        self.active_layer_id = Some(new_id.clone());
+        self.dirty_for_render = true;
+
+        self.record_tree_history(
+            "layer",
+            format!("Merge Folder {}", folder_meta.name),
+            Some(new_id),
+            before_layers,
+            before_active,
+            removed_grids,
+            vec![after_grid],
+            Vec::new(),
+            None,
+        );
+        Ok(new_meta)
+    }
+
+    /// Ingests raw RGBA8 (or 8-bit mask) dirty rectangle bytes directly into a layer's sparse tiles
+    /// (for UI-edited layers such as text, speech balloons, 3D bakes, or vector re-renders).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_dirty_rect(
+        &mut self,
+        layer_id: &str,
+        rect: RectI32,
+        bytes: &[u8],
+        is_mask: bool,
+        record_history: bool,
+        action_type: &str,
+        label: &str,
+        peer_id: Option<String>,
+        stroke_id: Option<String>,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<Vec<TileCoord>, String> {
+        let Some(node) = self.layer_mut(layer_id) else {
+            return Err(format!("Layer not found: {layer_id}"));
+        };
+        if !is_mask {
+            crate::tools::vector::refuse_vector_pixels(&node.meta)?;
+        }
+        let kind = if is_mask {
+            TileKind::Mask
+        } else {
+            TileKind::Raster
+        };
+        let before_snap = node.grid.snapshot_all_cow(kind);
+        let touched = if is_mask {
+            // Accept either 1-byte/px alpha or 4-byte/px RGBA8 mask buffers transparently
+            let px_count = (rect.width as usize) * (rect.height as usize);
+            if bytes.len() == px_count {
+                node.grid.write_mask8_rect(bytes, rect, scratch)?
+            } else if bytes.len() == px_count * 4 {
+                let mut mask8 = vec![0u8; px_count];
+                crate::tiles::pack_rgba8_to_mask8(bytes, &mut mask8);
+                node.grid.write_mask8_rect(&mask8, rect, scratch)?
+            } else {
+                return Err(format!(
+                    "Mask dirty rect length mismatch: expected {px_count} or {}, got {}",
+                    px_count * 4,
+                    bytes.len()
+                ));
+            }
+        } else {
+            let thresh = node.meta.mono_threshold.unwrap_or(128);
+            node.grid.write_rgba8_rect(bytes, rect, thresh, scratch)?
+        };
+
+        if is_mask {
+            node.meta.has_mask = true;
+            node.meta.mask_version = Some(node.grid.mask_version);
+        }
+
+        // Bump remote_epoch on tiles mutated by remote collaboration peers
+        let is_remote = peer_id
+            .as_deref()
+            .map(|p| !p.is_empty() && p != "local")
+            .unwrap_or(false);
+        if is_remote {
+            for &c in &touched {
+                let ep = node.grid.remote_epochs.entry(c).or_insert(0);
+                *ep = ep.saturating_add(1);
+            }
+        }
+
+        let deltas = node.grid.diff_from_full_snapshot(layer_id, kind, &before_snap);
+        self.dirty_for_render = true;
+
+        if record_history && !deltas.is_empty() {
+            let now = unix_now_ms();
+            self.history.push(HistoryEntry {
+                meta: HistoryItemMeta {
+                    id: next_history_id("hist", now),
+                    action_type: action_type.to_string(),
+                    label: label.to_string(),
+                    timestamp: now,
+                    time_formatted: format_time_hms(now),
+                    thumbnail_url: String::new(),
+                    layer_id: Some(layer_id.to_string()),
+                    undone: false,
+                },
+                tile_deltas: deltas,
+                layer_tree_delta: None,
+                canvas_resize_delta: None,
+                document_state_delta: None,
+                peer_id,
+                stroke_id,
+                is_mask_edit: is_mask,
+            });
+        }
+        Ok(touched)
+    }
+
+    /// Commits a batch of already-computed CoW tile deltas (e.g. from a live native DX12 brush stroke)
+    /// into the history stack and returns the new history entry ID.
+    pub fn record_stroke_deltas(
+        &mut self,
+        layer_id: &str,
+        action_type: &str,
+        label: &str,
+        tile_deltas: Vec<CowTileDelta>,
+        peer_id: Option<String>,
+        stroke_id: Option<String>,
+    ) -> Option<String> {
+        // A vector layer's pixels come from its strokes: paint that a tool already put on its
+        // tiles is taken back, not recorded. The layer transform moves the strokes right after, and
+        // "vector" is the engine drawing the strokes themselves.
+        let mut tile_deltas = tile_deltas;
+        if !matches!(action_type, "transform" | "vector") {
+            tile_deltas.retain(|delta| {
+                let Some(node) = self.layer_mut(&delta.layer_id) else { return true };
+                if node.meta.layer_type != LayerType::Vector || delta.kind == TileKind::Mask {
+                    return true;
+                }
+                node.grid.apply_delta(delta, true);
+                self.dirty_for_render = true;
+                false
+            });
+        }
+        if tile_deltas.is_empty() {
+            return None;
+        }
+        let now = unix_now_ms();
+        let entry_id = next_history_id("hist", now);
+        self.history.push(HistoryEntry {
+            meta: HistoryItemMeta {
+                id: entry_id.clone(),
+                action_type: action_type.to_string(),
+                label: label.to_string(),
+                timestamp: now,
+                time_formatted: format_time_hms(now),
+                thumbnail_url: String::new(),
+                layer_id: Some(layer_id.to_string()),
+                undone: false,
+            },
+            tile_deltas,
+            layer_tree_delta: None,
+            canvas_resize_delta: None,
+            document_state_delta: None,
+            peer_id,
+            stroke_id,
+            is_mask_edit: false,
+        });
+        self.dirty_for_render = true;
+        Some(entry_id)
+    }
+
+    /// Resizes or crops the entire document across all layers with an atomic CoW undo step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resize_canvas(
+        &mut self,
+        new_dims: CanvasDimensions,
+        offset_x: i32,
+        offset_y: i32,
+        scale_content: bool,
+        bg_hex: &str,
+        record_history: bool,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<(), String> {
+        if new_dims.width == 0 || new_dims.height == 0 {
+            return Err("Invalid target canvas dimensions".to_string());
+        }
+        let old_dims = self.dimensions;
+        let bg_rgba = parse_hex_rgba8(bg_hex);
+
+        let before_grids: Vec<(LayerId, SparseLayerGrid)> = self
+            .layers
+            .iter()
+            .map(|l| (l.meta.id.clone(), l.grid.clone_cow()))
+            .collect();
+
+        for node in &mut self.layers {
+            if !node.meta.layer_type.has_tiles() && !node.grid.has_mask {
+                continue;
+            }
+            let bg_fill = if Self::is_background_layer_id(&node.meta.id) {
+                bg_rgba
+            } else {
+                None
+            };
+            node.grid.resize_and_crop(
+                old_dims.width,
+                old_dims.height,
+                new_dims.width,
+                new_dims.height,
+                offset_x,
+                offset_y,
+                scale_content,
+                bg_fill,
+                scratch,
+            )?;
+        }
+
+        let has_geometry = self.layers.iter().any(|l| {
+            l.meta.comic_frames.as_ref().is_some_and(|frames| !frames.is_empty())
+                || l.meta.text_data.is_some()
+                || l.meta.vector_strokes.as_ref().is_some_and(|s| !s.is_empty())
+        });
+        let before_layers = (has_geometry && record_history)
+            .then(|| self.layers.iter().map(|l| l.meta.clone()).collect());
+        if has_geometry {
+            let (sx, sy, dx, dy) = if scale_content {
+                (new_dims.width as f64 / old_dims.width.max(1) as f64,
+                 new_dims.height as f64 / old_dims.height.max(1) as f64, 0.0, 0.0)
+            } else {
+                (1.0, 1.0, offset_x as f64, offset_y as f64)
+            };
+            let mean = (sx + sy) * 0.5;
+            let canvas = RectI32::new(0, 0, new_dims.width, new_dims.height);
+            for layer in &mut self.layers {
+                crate::tools::vector::resize_vector_layer(layer, canvas, [sx, sy], [dx, dy], scratch)?;
+                for panel in layer.meta.comic_frames.iter_mut().flatten() {
+                    for point in &mut panel.polygon {
+                        point.x = point.x * sx + dx;
+                        point.y = point.y * sy + dy;
+                    }
+                    if scale_content {
+                        panel.border_width = (panel.border_width * mean as f32).max(0.5);
+                    }
+                }
+                if let Some(text) = layer.meta.text_data.as_mut() {
+                    for (key, scale, delta) in [("x", sx, dx), ("y", sy, dy)] {
+                        if let Some(value) = text[key].as_f64() {
+                            text[key] = (value * scale + delta).into();
+                        }
+                    }
+                    if scale_content {
+                        for (key, scale, min) in [("fontSize", mean, 4.0), ("maxWidth", sx, 10.0)] {
+                            if let Some(value) = text[key].as_f64() {
+                                text[key] = (value * scale).round().max(min).into();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let after_grids: Vec<(LayerId, SparseLayerGrid)> = self
+            .layers
+            .iter()
+            .map(|l| (l.meta.id.clone(), l.grid.clone_cow()))
+            .collect();
+
+        self.dimensions = new_dims;
+        self.selection = None;
+        self.dirty_for_render = true;
+
+        if record_history {
+            let now = unix_now_ms();
+            let label = if scale_content {
+                format!("Resize Canvas ({} × {})", new_dims.width, new_dims.height)
+            } else {
+                format!("Crop / Resize Canvas ({} × {})", new_dims.width, new_dims.height)
+            };
+            self.history.push(HistoryEntry {
+                meta: HistoryItemMeta {
+                    id: next_history_id("hist", now),
+                    action_type: "canvas-resize".to_string(),
+                    label,
+                    timestamp: now,
+                    time_formatted: format_time_hms(now),
+                    thumbnail_url: String::new(),
+                    layer_id: self.active_layer_id.clone(),
+                    undone: false,
+                },
+                tile_deltas: Vec::new(),
+                // The resize delta already owns both sets of tiles.
+                layer_tree_delta: before_layers.map(|before_layers| LayerTreeMutation {
+                    before_layers,
+                    after_layers: self.layers.iter().map(|l| l.meta.clone()).collect(),
+                    before_active_layer_id: self.active_layer_id.clone(),
+                    after_active_layer_id: self.active_layer_id.clone(),
+                    before_grids: vec![],
+                    after_grids: vec![],
+                    coalesce_key: None,
+                }),
+                canvas_resize_delta: Some(CanvasResizeDelta {
+                    before_dimensions: old_dims,
+                    after_dimensions: new_dims,
+                    before_grids,
+                    after_grids,
+                }),
+                document_state_delta: None,
+                peer_id: None,
+                stroke_id: None,
+                is_mask_edit: false,
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Performs linear Undo by 1 step.
+    pub fn undo(&mut self) -> AppliedHistoryChange {
+        self.undo_with_scratch(None)
+    }
+
+    /// Linear Undo by 1 step; `scratch` lets contested tiles that are paged to disk be merged.
+    pub fn undo_with_scratch(&mut self, scratch: Option<&dyn ScratchBackend>) -> AppliedHistoryChange {
+        let cur = self.history.index();
+        if cur <= 0 {
+            return AppliedHistoryChange::default();
+        }
+        self.jump_to_history_with_scratch((cur - 1) as usize, scratch)
+    }
+
+    /// Performs linear Redo by 1 step.
+    pub fn redo(&mut self) -> AppliedHistoryChange {
+        self.redo_with_scratch(None)
+    }
+
+    /// Linear Redo by 1 step (see [`Self::undo_with_scratch`]).
+    pub fn redo_with_scratch(&mut self, scratch: Option<&dyn ScratchBackend>) -> AppliedHistoryChange {
+        let cur = self.history.index();
+        if cur < 0 || ((cur + 1) as usize) >= self.history.len() {
+            return AppliedHistoryChange::default();
+        }
+        self.jump_to_history_with_scratch((cur + 1) as usize, scratch)
+    }
+
+    /// Jumps to an arbitrary history index applying CoW tile & layer tree deltas in O(touched tiles).
+    pub fn jump_to_history(&mut self, target_index: usize) -> AppliedHistoryChange {
+        self.jump_to_history_with_scratch(target_index, None)
+    }
+
+    /// History jump that stays conflict-aware: a tile a collaborator changed after an entry was
+    /// recorded is merged per pixel instead of being swapped back wholesale. Without peers no
+    /// tile ever has a `remote_epoch`, so this is exactly the plain O(1) pointer swap.
+    pub fn jump_to_history_with_scratch(
+        &mut self,
+        target_index: usize,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> AppliedHistoryChange {
+        let steps = self.history.plan_jump(target_index);
+        let mut change = AppliedHistoryChange::default();
+
+        for (entry_idx, is_undo) in steps {
+            let entry = self.history.entries()[entry_idx].clone();
+            let sub = self.apply_history_entry(&entry, is_undo, true, scratch);
+            change.merge(sub);
+        }
+
+        if !change.is_empty() {
+            self.dirty_for_render = true;
+        }
+        change.finalize()
+    }
+
+    /// Collaborative selective undo: marks matching peer/stroke entry as an `undone` tombstone
+    /// without splicing out other peers' strokes. Tiles whose `remote_epoch` advanced after the
+    /// stroke was recorded are merged per pixel so the peers' pixels survive.
+    pub fn selective_undo(
+        &mut self,
+        peer_id: Option<&str>,
+        stroke_id: Option<&str>,
+    ) -> SelectiveUndoOutcome {
+        self.selective_undo_with_scratch(peer_id, stroke_id, None)
+    }
+
+    pub fn selective_undo_with_scratch(
+        &mut self,
+        peer_id: Option<&str>,
+        stroke_id: Option<&str>,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> SelectiveUndoOutcome {
+        let Some(idx) = self.history.find_and_mark_selective_undo(peer_id, stroke_id) else {
+            return SelectiveUndoOutcome {
+                applied: false,
+                stroke_id: stroke_id.map(|s| s.to_string()),
+                layer_id: None,
+                contested_tile_count: 0,
+                preserved_peer_edits: false,
+                history: self.history.snapshot(),
+                change: AppliedHistoryChange::default(),
+            };
+        };
+
+        let entry = self.history.entries()[idx].clone();
+        let change = self.apply_history_entry(&entry, true, true, scratch).finalize();
+        self.dirty_for_render = true;
+        let contested = change.contested_tile_count;
+
+        SelectiveUndoOutcome {
+            applied: true,
+            stroke_id: entry.stroke_id.clone(),
+            layer_id: entry.meta.layer_id.clone(),
+            contested_tile_count: contested,
+            preserved_peer_edits: contested > 0,
+            history: self.history.snapshot(),
+            change,
+        }
+    }
+
+    /// Collaborative selective redo: unmarks the most recent undone tombstone for `peer_id`
+    /// and reapplies it (contested tiles merged per pixel).
+    pub fn selective_redo(&mut self, peer_id: Option<&str>) -> SelectiveUndoOutcome {
+        self.selective_redo_with_scratch(peer_id, None)
+    }
+
+    pub fn selective_redo_with_scratch(
+        &mut self,
+        peer_id: Option<&str>,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> SelectiveUndoOutcome {
+        let Some(idx) = self.history.find_and_unmark_selective_redo(peer_id) else {
+            return SelectiveUndoOutcome {
+                applied: false,
+                stroke_id: None,
+                layer_id: None,
+                contested_tile_count: 0,
+                preserved_peer_edits: false,
+                history: self.history.snapshot(),
+                change: AppliedHistoryChange::default(),
+            };
+        };
+
+        let entry = self.history.entries()[idx].clone();
+        let change = self.apply_history_entry(&entry, false, true, scratch).finalize();
+        self.dirty_for_render = true;
+        let contested = change.contested_tile_count;
+
+        SelectiveUndoOutcome {
+            applied: true,
+            stroke_id: entry.stroke_id.clone(),
+            layer_id: entry.meta.layer_id.clone(),
+            contested_tile_count: contested,
+            preserved_peer_edits: contested > 0,
+            history: self.history.snapshot(),
+            change,
+        }
+    }
+
+    /// Raster coords whose tile differs between two grids (pointer inequality or presence).
+    fn diff_raster_coords(a: &SparseLayerGrid, b: &SparseLayerGrid) -> Vec<TileCoord> {
+        let mut out = Vec::new();
+        for (c, ta) in &a.tiles {
+            match b.tiles.get(c) {
+                Some(tb) if Arc::ptr_eq(ta, tb) => {}
+                _ => out.push(*c),
+            }
+        }
+        for c in b.tiles.keys() {
+            if !a.tiles.contains_key(c) {
+                out.push(*c);
+            }
+        }
+        out
+    }
+
+    fn mask_differs(a: &SparseLayerGrid, b: &SparseLayerGrid) -> bool {
+        if a.has_mask != b.has_mask {
+            return true;
+        }
+        if !a.has_mask {
+            return false;
+        }
+        if a.mask_default_value != b.mask_default_value || a.mask_tiles.len() != b.mask_tiles.len() {
+            return true;
+        }
+        a.mask_tiles
+            .iter()
+            .any(|(c, ta)| b.mask_tiles.get(c).is_none_or(|tb| !Arc::ptr_eq(ta, tb)))
+    }
+
+    fn record_delta_change(change: &mut AppliedHistoryChange, delta: &CowTileDelta) {
+        change.changed_layer_ids.insert(delta.layer_id.clone());
+        match delta.kind {
+            TileKind::Raster => change.add_tile(&delta.layer_id, delta.coord),
+            TileKind::Mask => {
+                change.changed_mask_layer_ids.insert(delta.layer_id.clone());
+            }
+            TileKind::ImpastoHeight => {}
+        }
+    }
+
+    fn apply_history_entry(
+        &mut self,
+        entry: &HistoryEntry,
+        is_undo: bool,
+        conflict_aware: bool,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> AppliedHistoryChange {
+        let mut change = AppliedHistoryChange {
+            document_state_delta: entry.document_state_delta.clone(),
+            ..AppliedHistoryChange::default()
+        };
+
+        // 1. Canvas resize / crop restoration
+        if let Some(ref cr) = entry.canvas_resize_delta {
+            self.dimensions = if is_undo {
+                cr.before_dimensions
+            } else {
+                cr.after_dimensions
+            };
+            let grids = if is_undo {
+                &cr.before_grids
+            } else {
+                &cr.after_grids
+            };
+            for (lid, grid_snap) in grids {
+                if let Some(node) = self.layer_mut(lid) {
+                    let restored = grid_snap.clone_cow();
+                    let coords = Self::diff_raster_coords(&node.grid, &restored);
+                    let mask_changed = Self::mask_differs(&node.grid, &restored);
+                    node.grid = restored;
+                    node.grid.mark_all_lods_dirty();
+                    change.changed_layer_ids.insert(lid.clone());
+                    change.add_tiles(lid, coords);
+                    if mask_changed {
+                        change.changed_mask_layer_ids.insert(lid.clone());
+                    }
+                }
+            }
+            change.dimensions_changed = true;
+        }
+
+        // 2. Layer tree mutation restoration (add, delete, reorder, properties, merge, masks)
+        if let Some(ref lt) = entry.layer_tree_delta {
+            let target_metas = if is_undo {
+                &lt.before_layers
+            } else {
+                &lt.after_layers
+            };
+            let restored_grids_map: HashMap<&str, &SparseLayerGrid> = (if is_undo {
+                &lt.before_grids
+            } else {
+                &lt.after_grids
+            })
+            .iter()
+            .map(|(id, g)| (id.as_str(), g))
+            .collect();
+
+            let mut existing_grids: HashMap<LayerId, SparseLayerGrid> = self
+                .layers
+                .drain(..)
+                .map(|l| (l.meta.id, l.grid))
+                .collect();
+
+            let mut restored_layers = Vec::with_capacity(target_metas.len());
+            for meta in target_metas {
+                let existing = existing_grids.remove(&meta.id);
+                let grid = if let Some(snap) = restored_grids_map.get(meta.id.as_str()) {
+                    let mut g = snap.clone_cow();
+                    g.mark_all_lods_dirty();
+                    let empty = SparseLayerGrid::new(g.format);
+                    let prev = existing.as_ref().unwrap_or(&empty);
+                    change.add_tiles(&meta.id, Self::diff_raster_coords(prev, &g));
+                    if Self::mask_differs(prev, &g) {
+                        change.changed_mask_layer_ids.insert(meta.id.clone());
+                    }
+                    g
+                } else if let Some(existing) = existing {
+                    existing
+                } else {
+                    SparseLayerGrid::new(TileFormat::Color32Bit)
+                };
+                change.changed_layer_ids.insert(meta.id.clone());
+                restored_layers.push(LayerNode {
+                    meta: meta.clone(),
+                    grid,
+                });
+            }
+            self.layers = restored_layers;
+
+            self.active_layer_id = if is_undo {
+                lt.before_active_layer_id.clone()
+            } else {
+                lt.after_active_layer_id.clone()
+            };
+            change.layers_changed = true;
+        }
+
+        // 3. CoW raster & mask tile deltas
+        let non_invertible = crate::history::merge::is_non_invertible_action(&entry.meta.action_type);
+        for delta in &entry.tile_deltas {
+            let Some(node) = self.layer_mut(&delta.layer_id) else {
+                continue;
+            };
+            let live_epoch = node
+                .grid
+                .remote_epochs
+                .get(&delta.coord)
+                .copied()
+                .unwrap_or(0);
+            let contested = conflict_aware && live_epoch > delta.remote_epoch;
+            let (source, target) = if is_undo {
+                (&delta.after, &delta.before)
+            } else {
+                (&delta.before, &delta.after)
+            };
+            let current = node.grid.tile_map(delta.kind).get(&delta.coord).cloned();
+            let untouched_since = match (&current, source) {
+                (Some(c), Some(s)) => Arc::ptr_eq(c, s),
+                (None, None) => true,
+                _ => false,
+            };
+
+            if !contested || untouched_since {
+                node.grid.apply_delta(delta, is_undo);
+                if delta.kind == TileKind::Mask {
+                    node.meta.mask_version = Some(node.grid.mask_version);
+                }
+                Self::record_delta_change(&mut change, delta);
+                continue;
+            }
+
+            // A peer edited this tile after the entry was recorded: merge per pixel.
+            let (format, empty_value) = match delta.kind {
+                TileKind::Raster => (node.grid.format, 0u8),
+                TileKind::Mask => (TileFormat::Grayscale8Bit, node.grid.mask_default_value),
+                TileKind::ImpastoHeight => (TileFormat::Height16Float, 0u8),
+            };
+            let merged = crate::history::merge::merge_contested_tile(
+                format,
+                delta.kind,
+                empty_value,
+                source.as_ref(),
+                target.as_ref(),
+                current.as_ref(),
+                non_invertible,
+                scratch,
+            );
+            let result = match merged {
+                Ok(r) => r,
+                Err(err) => {
+                    // Pixels unreadable (e.g. paged out with no scratch backend): fall back
+                    // to the plain tile swap rather than silently ignoring the undo.
+                    eprintln!("[history] contested tile merge failed, swapping tile: {err}");
+                    node.grid.apply_delta(delta, is_undo);
+                    if delta.kind == TileKind::Mask {
+                        node.meta.mask_version = Some(node.grid.mask_version);
+                    }
+                    Self::record_delta_change(&mut change, delta);
+                    continue;
+                }
+            };
+            if result.peer_pixels > 0 {
+                change.contested_tile_count += 1;
+            }
+            let crate::history::merge::MergeOutcome::Replace(new_tile) = result.outcome else {
+                continue;
+            };
+            match (delta.kind, new_tile) {
+                (TileKind::Raster, Some(t)) => node.grid.set_tile(delta.coord, t),
+                (TileKind::Raster, None) => {
+                    node.grid.remove_tile(delta.coord);
+                }
+                (TileKind::Mask, Some(t)) => node.grid.set_mask_tile(delta.coord, t),
+                (TileKind::Mask, None) => {
+                    node.grid.remove_mask_tile(delta.coord);
+                }
+                (TileKind::ImpastoHeight, Some(t)) => node.grid.set_impasto_tile(delta.coord, t),
+                (TileKind::ImpastoHeight, None) => {
+                    node.grid.remove_impasto_tile(delta.coord);
+                }
+            }
+            if delta.kind == TileKind::Mask {
+                node.meta.mask_version = Some(node.grid.mask_version);
+            }
+            Self::record_delta_change(&mut change, delta);
+        }
+
+        // 4. Document-level state must also be correct in native snapshots and checkpoints.
+        if let Some(ref doc_delta) = entry.document_state_delta {
+            if let Some(obj) = doc_delta.as_object() {
+                let timeline_key = if is_undo {
+                    "beforeAnimationTimeline"
+                } else {
+                    "afterAnimationTimeline"
+                };
+                if let Some(timeline) = obj.get(timeline_key) {
+                    self.animation_timeline = Some(if timeline.is_null() {
+                        serde_json::json!({ "disabled": true })
+                    } else {
+                        timeline.clone()
+                    });
+                }
+                let key = if is_undo {
+                    "beforeCanvasTexture"
+                } else {
+                    "afterCanvasTexture"
+                };
+                if let Some(val) = obj.get(key) {
+                    if val.is_null() {
+                        self.canvas_texture = None;
+                    } else if let Ok(cfg) =
+                        serde_json::from_value::<CanvasTextureConfig>(val.clone())
+                    {
+                        self.canvas_texture = cfg.sanitized();
+                    }
+                    self.dirty_for_render = true;
+                }
+            }
+        }
+
+        change
+    }
+
+    fn collect_subtree_ids(&self, root_id: &str) -> Vec<LayerId> {
+        let mut out = vec![root_id.to_string()];
+        let mut idx = 0;
+        while idx < out.len() {
+            let parent = out[idx].clone();
+            for l in &self.layers {
+                if l.meta.parent_id.as_deref() == Some(parent.as_str())
+                    && !out.contains(&l.meta.id)
+                {
+                    out.push(l.meta.id.clone());
+                }
+            }
+            idx += 1;
+        }
+        out
+    }
+
+    /// Generates a 64×64 (or custom size) RGBA8 PNG thumbnail data URL directly from Rust tiles.
+    pub fn generate_layer_thumbnail_data_url(
+        &self,
+        layer_id: &str,
+        max_w: u32,
+        max_h: u32,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<String, String> {
+        let Some(node) = self.layer(layer_id) else {
+            return Err(format!("Layer not found: {layer_id}"));
+        };
+        let (tw, th, rgba) = compositor_cpu::render_layer_thumbnail_rgba(
+            node,
+            self.dimensions.width,
+            self.dimensions.height,
+            max_w,
+            max_h,
+            scratch,
+        )?;
+        let png = png_codec::encode_rgba8_to_png(tw, th, &rgba)?;
+        Ok(png_codec::png_bytes_to_data_url(&png))
+    }
+
+    /// Generates a 64×64 PNG thumbnail data URL for a layer's non-destructive 8-bit mask.
+    pub fn generate_mask_thumbnail_data_url(
+        &self,
+        layer_id: &str,
+        max_w: u32,
+        max_h: u32,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<Option<String>, String> {
+        let Some(node) = self.layer(layer_id) else {
+            return Err(format!("Layer not found: {layer_id}"));
+        };
+        if !node.grid.has_mask {
+            return Ok(None);
+        }
+        let (tw, th, rgba) = compositor_cpu::render_mask_thumbnail_rgba(
+            node,
+            self.dimensions.width,
+            self.dimensions.height,
+            max_w,
+            max_h,
+            scratch,
+        )?;
+        let png = png_codec::encode_rgba8_to_png(tw, th, &rgba)?;
+        Ok(Some(png_codec::png_bytes_to_data_url(&png)))
+    }
+
+    /// Renders a flattened preview PNG of all visible layers (used for `.ink` `preview.png`,
+    /// Recent Documents, crash recovery thumbnails, and timelapse frame capture!).
+    pub fn render_flattened_png(
+        &self,
+        max_dim: u32,
+        fill_white_bg: bool,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let (w, h, rgba) = compositor_cpu::composite_document_downscaled_rgba(
+            self,
+            max_dim,
+            fill_white_bg,
+            scratch,
+        )?;
+        let png = png_codec::encode_rgba8_to_png(w, h, &rgba)?;
+        Ok((w, h, png))
+    }
+
+    /// CPU compositing reads layer visibility directly. Apply the same cel mask as
+    /// the GPU to a snapshot, never to the artist's actual layer tree.
+    pub fn snapshot_for_flatten(&self, visibility: &HashMap<String, bool>) -> Self {
+        let mut snapshot = self.clone_cow_snapshot();
+        if !visibility.is_empty() {
+            for layer in &mut snapshot.layers {
+                layer.meta.visible = crate::compositor::layer_tree::is_node_visible(layer, visibility);
+            }
+        }
+        snapshot
+    }
+
+    /// Zero-copy Copy-on-Write snapshot of document metadata and `Arc<TileData>` grids for
+    /// lock-free background I/O (recovery checkpoints, `.ink` ZIP serialization, GPU/CPU flatten).
+    /// Runs in microseconds under a brief `docs.read()` guard so the guard can be dropped
+    /// immediately before any DEFLATE/ZIP/PNG/GPU readback work begins.
+    pub fn clone_cow_snapshot(&self) -> Self {
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| LayerNode {
+                meta: l.meta.clone(),
+                grid: SparseLayerGrid {
+                    format: l.grid.format,
+                    tiles: l.grid.tiles.clone(),
+                    has_mask: l.grid.has_mask,
+                    mask_default_value: l.grid.mask_default_value,
+                    mask_tiles: l.grid.mask_tiles.clone(),
+                    impasto_tiles: l.grid.impasto_tiles.clone(),
+                    dirty_lods: crate::tiles::per_lod(),
+                    layer_version: l.grid.layer_version,
+                    mask_version: l.grid.mask_version,
+                    remote_epochs: HashMap::new(),
+                },
+            })
+            .collect();
+        Self {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            dimensions: self.dimensions,
+            color_mode: self.color_mode,
+            default_tone_frequency: self.default_tone_frequency,
+            layers,
+            active_layer_id: self.active_layer_id.clone(),
+            history: HistoryStack::new(0),
+            perspective_ruler: self.perspective_ruler.clone(),
+            straight_ruler: self.straight_ruler.clone(),
+            animation_timeline: self.animation_timeline.clone(),
+            timelapse: self.timelapse.clone(),
+            canvas_texture: self.canvas_texture.clone(),
+            work_time_ms: self.work_time_ms,
+            preview_data_url: None,
+            selection: None,
+            dirty_for_render: false,
+            last_accessed_ms: self.last_accessed_ms,
+        }
+    }
+
+    /// Creates a CoW snapshot suitable for running heavy read-only or single-layer tool
+    /// computations (magic wand, flood fill, filters, histograms) completely off `docs.write()`,
+    /// preserving the active `selection`, `remote_epochs`, and `dirty_lods` with a fresh
+    /// history buffer that captures only the tool's resulting entry.
+    pub fn clone_cow_snapshot_for_tool(&self) -> Self {
+        let mut snap = self.clone_cow_snapshot();
+        for (dst, src) in snap.layers.iter_mut().zip(self.layers.iter()) {
+            dst.grid.dirty_lods = src.grid.dirty_lods.clone();
+            dst.grid.remote_epochs = src.grid.remote_epochs.clone();
+        }
+        snap.selection = self.selection.clone();
+        snap
+    }
+
+    /// Collects all `Arc<TileData>` references in this document (layers + history).
+    pub fn collect_all_tile_refs<'a>(&'a self, out: &mut Vec<&'a Arc<TileData>>) {
+        for l in &self.layers {
+            out.extend(l.grid.tiles.values());
+            out.extend(l.grid.mask_tiles.values());
+            out.extend(l.grid.impasto_tiles.values());
+        }
+        self.history.collect_tile_refs(out);
+    }
+
+    /// Helper: returns the active layer's blend mode or Normal.
+    pub fn active_blend_mode(&self) -> BlendMode {
+        self.active_layer()
+            .map(|l| l.meta.blend_mode)
+            .unwrap_or(BlendMode::Normal)
+    }
+}
+
+#[cfg(test)]
+mod track_cel_tests {
+    use super::*;
+
+    fn ids(doc: &Document) -> Vec<&str> {
+        doc.layers.iter().map(|l| l.meta.id.as_str()).collect()
+    }
+
+    fn animation(timeline: serde_json::Value) -> Document {
+        let dims = CanvasDimensions { width: 16, height: 16, dpi: 72 };
+        let mut doc = Document::new_blank("d", "Tracks", dims, CanvasColorMode::Color, "transparent", 60.0, 10);
+        doc.layers.clear();
+        for id in ["scenery", "face-1", "mouth-1"] {
+            doc.add_layer(LayerNodeMeta::new_raster(id, id), Some(0), false, false);
+        }
+        doc.animation_timeline = Some(timeline);
+        doc
+    }
+
+    #[test]
+    fn a_pen_drawing_joins_the_active_track_and_its_place_in_the_stack() {
+        let tracks = serde_json::json!([{ "id": "mouth", "name": "Mouth", "cels": { "0": "mouth-1" } }]);
+        let main = serde_json::json!({ "cels": { "0": "face-1" }, "tracks": tracks, "activeTrackId": "main" });
+        let mut doc = animation(main.clone());
+        doc.add_auto_cel(LayerNodeMeta::new_raster("face-2", "Face 2"), 8);
+        assert_eq!(ids(&doc), ["mouth-1", "face-2", "face-1", "scenery"], "a later face stays under the mouth");
+        let timeline = doc.animation_timeline.clone().unwrap();
+        assert_eq!(timeline["cels"]["8"], "face-2");
+        assert_eq!(timeline["tracks"], main["tracks"]);
+
+        let mut before = timeline.clone();
+        before["activeTrackId"] = "mouth".into();
+        doc.animation_timeline = Some(before.clone());
+        doc.add_auto_cel(LayerNodeMeta::new_raster("mouth-2", "Mouth 2"), 4);
+        assert_eq!(ids(&doc)[0], "mouth-2");
+        let after = doc.animation_timeline.clone().unwrap();
+        assert_eq!(after["tracks"][0]["cels"]["4"], "mouth-2");
+        assert_eq!(after["cels"], before["cels"]);
+
+        doc.undo();
+        assert_eq!(ids(&doc), ["mouth-1", "face-2", "face-1", "scenery"]);
+        assert!(doc.animation_timeline.as_ref().unwrap()["tracks"][0]["cels"].get("4").is_none());
+    }
+
+    #[test]
+    fn the_first_drawing_of_a_track_goes_above_the_tracks_before_it() {
+        let mut doc = animation(serde_json::json!({
+            "cels": { "0": "face-1" }, "activeTrackId": "eyes",
+            "tracks": [{ "id": "eyes", "cels": {} }, { "id": "mouth", "cels": { "0": "mouth-1" } }],
+        }));
+        doc.add_auto_cel(LayerNodeMeta::new_raster("eyes-1", "Eyes 1"), 3);
+        assert_eq!(ids(&doc), ["mouth-1", "eyes-1", "face-1", "scenery"]);
+    }
+
+    #[test]
+    fn an_empty_main_track_starts_below_the_mouth() {
+        let mut doc = animation(serde_json::json!({
+            "cels": {}, "tracks": [{ "id": "mouth", "cels": { "0": "mouth-1" } }],
+        }));
+        doc.add_auto_cel(LayerNodeMeta::new_raster("first-face", "First Face"), 0);
+        assert_eq!(ids(&doc), ["mouth-1", "first-face", "face-1", "scenery"]);
+        assert_eq!(doc.animation_timeline.as_ref().unwrap()["tracks"][0]["cels"]["0"], "mouth-1");
+    }
+
+    #[test]
+    fn one_track_keeps_adding_drawings_on_top() {
+        let mut doc = animation(serde_json::json!({ "cels": { "0": "face-1" } }));
+        doc.add_auto_cel(LayerNodeMeta::new_raster("face-2", "Face 2"), 8);
+        assert_eq!(ids(&doc)[0], "face-2");
+        assert_eq!(doc.animation_timeline.unwrap()["cels"]["8"], "face-2");
+    }
+}
+
+#[cfg(test)]
+mod resize_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn resize_moves_panel_clips_and_text_with_pixels_through_undo_and_redo() {
+        let dims = CanvasDimensions { width: 32, height: 24, dpi: 72 };
+        let mut doc = Document::new_blank("d", "Resize", dims, CanvasColorMode::Color, "transparent", 60.0, 10);
+        let mut folder = LayerNodeMeta::new_folder("folder", "Panel");
+        folder.comic_frames = Some(serde_json::from_value(serde_json::json!([{
+            "id": "a", "layerId": "folder", "polygon": [{"x":3,"y":5},{"x":6,"y":5},{"x":6,"y":9}],
+            "borderWidth": 2, "gutterVertical": 1, "gutterHorizontal": 1, "clipChildren": true
+        }])).unwrap());
+        doc.add_layer(folder, None, false, false);
+        let mut words = LayerNodeMeta::new_raster("words", "Title");
+        words.layer_type = LayerType::Text;
+        words.text_data = Some(serde_json::json!({"x":3, "y":5, "fontSize":10, "maxWidth":18, "text":"Hi"}));
+        doc.add_layer(words, None, false, false);
+        let check = |doc: &Document, x: f64, y: f64, scale: f64| {
+            let panel = &doc.layer("folder").unwrap().meta.comic_frames.as_ref().unwrap()[0];
+            assert_eq!((panel.polygon[0].x, panel.polygon[0].y), (x, y));
+            assert_eq!(panel.border_width, (2.0 * scale) as f32);
+            let text = doc.layer("words").unwrap().meta.text_data.as_ref().unwrap();
+            assert_eq!((text["x"].as_f64(), text["y"].as_f64()), (Some(x), Some(y)));
+            assert_eq!(text["fontSize"].as_f64(), Some(10.0 * scale));
+            assert_eq!(text["maxWidth"].as_f64(), Some(18.0 * scale));
+            assert_eq!(text["text"], "Hi");
+        };
+        let padded = CanvasDimensions { width: 48, ..dims };
+        doc.resize_canvas(padded, 16, -2, false, "transparent", true, None).unwrap();
+        check(&doc, 19.0, 3.0, 1.0);
+        doc.undo();
+        check(&doc, 3.0, 5.0, 1.0);
+        doc.redo();
+        check(&doc, 19.0, 3.0, 1.0);
+        let scaled = CanvasDimensions { width: 96, height: 48, ..dims };
+        doc.resize_canvas(scaled, 0, 0, true, "transparent", true, None).unwrap();
+        check(&doc, 38.0, 6.0, 2.0);
+        doc.undo();
+        check(&doc, 19.0, 3.0, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod background_color_tests {
+    use super::*;
+
+    #[test]
+    fn set_background_color_works_on_locked_bg_and_supports_undo_redo() {
+        let dims = CanvasDimensions {
+            width: 64,
+            height: 64,
+            dpi: 300,
+        };
+        let mut doc = Document::new_blank_with_texture(
+            "doc-bg-test",
+            "BgTest",
+            dims,
+            CanvasColorMode::Color,
+            "#ffffff",
+            60.0,
+            None,
+            20,
+        );
+        let bg_id = "layer-bg-doc-bg-test";
+        let top_id = "layer-1-doc-bg-test";
+        assert!(doc.layer(bg_id).unwrap().meta.locked);
+        assert_eq!(
+            doc.layer(bg_id).unwrap().meta.background_color.as_deref(),
+            Some("#ffffff")
+        );
+
+        let normalized = doc.set_background_color(bg_id, "#1a2B3c", true).unwrap();
+        assert_eq!(normalized, "#1a2b3c");
+        assert_eq!(doc.active_layer_id.as_deref(), Some(top_id));
+        assert_eq!(
+            doc.layer(bg_id).unwrap().meta.background_color.as_deref(),
+            Some("#1a2b3c")
+        );
+        let px = doc
+            .layer(bg_id)
+            .unwrap()
+            .grid
+            .read_rgba8_rect(RectI32::new(0, 0, 1, 1), false, None)
+            .unwrap();
+        assert_eq!(&px[..4], &[0x1a, 0x2b, 0x3c, 255]);
+
+        // Undo restores white tiles & #ffffff metadata
+        let undo_change = doc.undo();
+        assert!(undo_change.layers_changed);
+        assert_eq!(
+            doc.layer(bg_id).unwrap().meta.background_color.as_deref(),
+            Some("#ffffff")
+        );
+        let px_undo = doc
+            .layer(bg_id)
+            .unwrap()
+            .grid
+            .read_rgba8_rect(RectI32::new(0, 0, 1, 1), false, None)
+            .unwrap();
+        assert_eq!(&px_undo[..4], &[255, 255, 255, 255]);
+
+        // Redo restores #1a2b3c tiles & metadata
+        let redo_change = doc.redo();
+        assert!(redo_change.layers_changed);
+        assert_eq!(
+            doc.layer(bg_id).unwrap().meta.background_color.as_deref(),
+            Some("#1a2b3c")
+        );
+        let px_redo = doc
+            .layer(bg_id)
+            .unwrap()
+            .grid
+            .read_rgba8_rect(RectI32::new(0, 0, 1, 1), false, None)
+            .unwrap();
+        assert_eq!(&px_redo[..4], &[0x1a, 0x2b, 0x3c, 255]);
+
+        // Transparent clears raster tiles cleanly
+        let transp = doc.set_background_color(bg_id, "transparent", true).unwrap();
+        assert_eq!(transp, "transparent");
+        assert_eq!(
+            doc.layer(bg_id).unwrap().meta.background_color.as_deref(),
+            Some("transparent")
+        );
+        let px_transp = doc
+            .layer(bg_id)
+            .unwrap()
+            .grid
+            .read_rgba8_rect(RectI32::new(0, 0, 1, 1), false, None)
+            .unwrap();
+        assert_eq!(&px_transp[..4], &[0, 0, 0, 0]);
+    }
+}

@@ -1,0 +1,41 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Database and temp files
+*.db
+
+# Secrets and signing keys
+*.key
+*.pub
+*.pem
+.env
+.env.*
+
+# Rust Cargo workspace build artifacts
+/target
+
+
+# DXC shader compiler staged from the Windows SDK by src-tauri/build.rs
+/src-tauri/dxc/

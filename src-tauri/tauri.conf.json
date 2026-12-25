@@ -1,0 +1,93 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Aniframe",
+  "version": "0.5.0",
+  "identifier": "io.github.tenzyz.aniframe",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "macOSPrivateApi": true,
+    "windows": [
+      {
+        "label": "splash",
+        "title": "Aniframe",
+        "url": "splash.html",
+        "width": 720,
+        "height": 430,
+        "center": true,
+        "decorations": false,
+        "resizable": false,
+        "transparent": false,
+        "shadow": true,
+        "alwaysOnTop": true,
+        "visible": true,
+        "skipTaskbar": true,
+        "backgroundColor": "#54585c",
+        "additionalBrowserArgs": "--disable-features=StylusHandwritingWin,StylusHandwriting,msAbydos,msAbydosHandwritingAttr,msAbydosGestureSupport"
+      },
+      {
+        "label": "main",
+        "title": "Aniframe",
+        "width": 1280,
+        "height": 840,
+        "minWidth": 900,
+        "minHeight": 600,
+        "maximized": true,
+        "decorations": false,
+        "transparent": false,
+        "backgroundColor": "#16161600",
+        "visible": false,
+        "additionalBrowserArgs": "--disable-features=StylusHandwritingWin,StylusHandwriting,msAbydos,msAbydosHandwritingAttr,msAbydosGestureSupport"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost blob: data:; font-src 'self' data:; media-src 'self' blob: data:; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost ws: wss: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "createUpdaterArtifacts": false,
+    "publisher": "Aniframe contributors",
+    "shortDescription": "Drawing and frame-by-frame animation",
+    "copyright": "Copyright © 2026 Aniframe contributors. Based on Ink Studio, Copyright © 2026 Sora",
+    "license": "GPL-3.0",
+    "licenseFile": "../LICENSE",
+    "fileAssociations": [
+      {
+        "ext": ["ink"],
+        "name": "Aniframe Project",
+        "description": "Aniframe Project File",
+        "role": "Editor"
+      },
+      {
+        "ext": ["inkb"],
+        "name": "Aniframe Brush",
+        "description": "Aniframe Brush Preset File",
+        "role": "Editor"
+      }
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdBRTA5NjI3MkFDQTNDQzAKUldUQVBNb3FKNWJnZW9LckltUVliYUplbi9DUEtzejhGWU9rbkpiQnZNNzNqV0xDODB6MmFFczcK",
+      "endpoints": [
+        "https://github.com/TenzyZ/aniframe-app/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

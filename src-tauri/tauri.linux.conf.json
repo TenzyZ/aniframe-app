@@ -1,0 +1,91 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "splash",
+        "title": "Aniframe",
+        "url": "splash.html",
+        "width": 720,
+        "height": 430,
+        "center": true,
+        "decorations": false,
+        "resizable": false,
+        "transparent": false,
+        "shadow": true,
+        "alwaysOnTop": true,
+        "visible": true,
+        "skipTaskbar": true,
+        "backgroundColor": "#54585c"
+      },
+      {
+        "label": "main",
+        "title": "Aniframe",
+        "width": 1280,
+        "height": 840,
+        "minWidth": 900,
+        "minHeight": 600,
+        "maximized": true,
+        "decorations": false,
+        "transparent": true,
+        "backgroundColor": "#16161600",
+        "visible": false
+      }
+    ]
+  },
+  "bundle": {
+    "targets": ["deb", "rpm", "appimage"],
+    "category": "GraphicsAndDesign",
+    "fileAssociations": [
+      {
+        "ext": ["ink"],
+        "name": "Aniframe Project",
+        "description": "Aniframe Project File",
+        "role": "Editor",
+        "mimeType": "application/x-aniframe-project"
+      },
+      {
+        "ext": ["inkb"],
+        "name": "Aniframe Brush",
+        "description": "Aniframe Brush Preset File",
+        "role": "Editor",
+        "mimeType": "application/x-aniframe-brush"
+      }
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libvulkan1",
+          "xdg-desktop-portal",
+          "gstreamer1.0-plugins-good",
+          "gstreamer1.0-plugins-bad",
+          "gstreamer1.0-nice"
+        ],
+        "recommends": ["ffmpeg"],
+        "desktopTemplate": "linux/aniframe.desktop.hbs",
+        "files": {
+          "/usr/share/mime/packages/aniframe.xml": "linux/aniframe-mime.xml"
+        }
+      },
+      "rpm": {
+        "depends": [
+          "webkit2gtk4.1",
+          "gtk3",
+          "vulkan-loader",
+          "xdg-desktop-portal",
+          "gstreamer1-plugins-good",
+          "gstreamer1-plugins-bad-free",
+          "libnice-gstreamer1"
+        ],
+        "desktopTemplate": "linux/aniframe.desktop.hbs",
+        "files": {
+          "/usr/share/mime/packages/aniframe.xml": "linux/aniframe-mime.xml"
+        }
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
+  }
+}

@@ -1,0 +1,72 @@
+name: Update test
+
+# Installs an older build on a clean Windows machine, presses "Download update" on the home screen
+# and checks that the release from the given Release run takes its place. Run before publishing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: ID of the Release run to test (the number in its address)
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  update:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # The old build only has to run, not to be fast.
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: rustup toolchain install stable --profile minimal
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: update-test
+
+      - name: Download the signed setup
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name release --dir release
+
+      # Same app and same public key; only the version and the address of latest.json differ.
+      - name: Build an older version that looks for updates on this machine
+        shell: bash
+        run: |
+          npm ci
+          cat > old.json <<'JSON'
+          {
+            "version": "0.0.1",
+            "plugins": {
+              "updater": {
+                "endpoints": ["http://127.0.0.1:8123/latest.json"],
+                "dangerousInsecureTransportProtocol": true
+              }
+            }
+          }
+          JSON
+          npx tauri build --ci --bundles nsis --config old.json
+
+      - name: Install it, press the button and check the new version
+        run: node .github/scripts/update-test.mjs release target/release/bundle/nsis/Aniframe_0.0.1_x64-setup.exe
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: update-test
+          path: update-test/
+          if-no-files-found: ignore
+          retention-days: 7
