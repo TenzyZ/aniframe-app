@@ -10,6 +10,10 @@ All data created or managed by Aniframe stays on your computer, including:
 - Application settings, custom shortcuts, brush presets, and workspace layouts
 - Temporary LZ4-compressed scratch disk files and write-ahead log (WAL) crash recovery data
 
+If you have allowed Aniframe to read the clipboard (Windows asks the first time you paste a picture),
+it also looks there for a drawing-session invite when you return to its window. What it reads stays
+on your computer.
+
 Your Documents folder may be a synced one (OneDrive, iCloud), so copies and exports saved to
 `Documents/Aniframe` are then uploaded by that service.
 

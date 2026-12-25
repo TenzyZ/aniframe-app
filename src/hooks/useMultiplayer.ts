@@ -42,6 +42,7 @@ import {
   ParsedCollabTarget,
 } from '../services/multiplayerService';
 import type { WebRtcTurnConfig } from '../services/webrtcHostHub';
+import { readClipboardTextIfAllowed } from '../utils/clipboardPermission';
 import {
   deriveRoomKeys,
   generateP2pRoomCredentials,
@@ -2184,18 +2185,13 @@ export function useMultiplayer({
     const checkClipboardForInvite = async () => {
       if (isConnected || connectionStatus === 'reconnecting') return;
 
-      try {
-        if (!navigator.clipboard || !navigator.clipboard.readText) return;
-        const text = await navigator.clipboard.readText();
-        if (!text || text === lastProcessedClipboardUrlRef.current) return;
+      const text = await readClipboardTextIfAllowed();
+      if (!text || text === lastProcessedClipboardUrlRef.current) return;
 
-        const parsed = parseCollabTarget(text);
-        if (parsed) {
-          lastProcessedClipboardUrlRef.current = text;
-          setClipboardInvite(parsed);
-        }
-      } catch {
-        // Clipboard read permission might be denied or window not focused
+      const parsed = parseCollabTarget(text);
+      if (parsed) {
+        lastProcessedClipboardUrlRef.current = text;
+        setClipboardInvite(parsed);
       }
     };
 

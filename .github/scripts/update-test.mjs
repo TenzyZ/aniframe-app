@@ -50,7 +50,7 @@ let seen = '';
 const page = await until('the app window', 90, async () => {
   const pages = await fetch('http://127.0.0.1:9333/json').then((r) => r.json()).catch((e) => String(e.cause ?? e));
   seen = JSON.stringify(pages);
-  return Array.isArray(pages) && pages.find((p) => p.type === 'page' && !p.url.includes('splash'));
+  return Array.isArray(pages) && pages.find((p) => p.url.startsWith('http://tauri.localhost') && !p.url.includes('splash'));
 }).catch((error) => {
   console.log('Last seen on the debugging port:', seen);
   throw error;
