@@ -16,26 +16,26 @@
   },
   "dependencies": {
     "@fontsource/zen-kaku-gothic-new": "^5.3.2",
-    "@tailwindcss/vite": "^4.3.3",
+    "@tailwindcss/vite": "^4.3.5",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
-    "@types/three": "^0.186.0",
-    "ag-psd": "^31.0.2",
-    "fflate": "^0.8.3",
-    "lucide-react": "^1.48.0",
-    "react": "^19.1.0",
-    "react-dom": "^19.1.0",
+    "@types/three": "^0.188.0",
+    "ag-psd": "^34.2.8",
+    "fflate": "^0.8.4",
+    "lucide-react": "^1.95.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "tailwindcss": "^4.3.3",
-    "three": "^0.186.1"
+    "three": "^0.188.0"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.13.0",
-    "@types/react": "^19.1.8",
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.1.6",
-    "@vitejs/plugin-react": "^6.0.2",
-    "typescript": "~6.0.3",
+    "@vitejs/plugin-react": "^6.4.0",
+    "typescript": "~7.1.2",
     "vite": "^8.0.16",
     "vitest": "^5.0.2"
   }
