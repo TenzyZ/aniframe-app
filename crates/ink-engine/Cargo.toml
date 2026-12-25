@@ -11,9 +11,9 @@ crc32fast = "1.5"
 crossbeam-channel = "0.5"
 flate2 = "1.0"
 half = "2.7"
-lz4_flex = "0.11"
-parking_lot = "0.12"
-pollster = "0.4"
+lz4_flex = "0.14"
+parking_lot = "0.13"
+pollster = "1.0"
 rayon = "1.10"
 rtrb = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -26,7 +26,7 @@ wgpu = { version = "30", default-features = false, features = ["std", "parking_l
 wgpu = { version = "30", default-features = false, features = ["dx12"] }
 # CPU compatibility backend: shows the CPU-rendered viewport through a D3D11 composition
 # swapchain on the same DirectComposition visual (D3D11 runs on every Windows 10/11 PC, VM, RDP).
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
@@ -34,8 +34,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
 ] }
-windows-core = "0.62"
-windows-sys = { version = "0.59", features = [
+windows-core = "0.101"
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_SystemInformation",
     "Win32_System_Performance",
