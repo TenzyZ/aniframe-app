@@ -42,22 +42,18 @@ jobs:
           RUN_ID: ${{ inputs.run_id }}
         run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name release --dir release
 
-      # Same app and same public key; only the version and the address of latest.json differ.
+      # Same app and same public key. Only the version, the address of latest.json and a debugging
+      # port differ. The test presses the button through that port.
       - name: Build an older version that looks for updates on this machine
         shell: bash
         run: |
           npm ci
-          cat > old.json <<'JSON'
-          {
-            "version": "0.0.1",
-            "plugins": {
-              "updater": {
-                "endpoints": ["http://127.0.0.1:8123/latest.json"],
-                "dangerousInsecureTransportProtocol": true
-              }
-            }
-          }
-          JSON
+          node -e '
+            const { app } = JSON.parse(require("fs").readFileSync("src-tauri/tauri.conf.json", "utf8"));
+            for (const window of app.windows) window.additionalBrowserArgs += " --remote-debugging-port=9333";
+            const updater = { endpoints: ["http://127.0.0.1:8123/latest.json"], dangerousInsecureTransportProtocol: true };
+            const old = { version: "0.0.1", app: { windows: app.windows }, plugins: { updater } };
+            require("fs").writeFileSync("old.json", JSON.stringify(old));'
           npx tauri build --ci --bundles nsis --config old.json
 
       - name: Install it, press the button and check the new version

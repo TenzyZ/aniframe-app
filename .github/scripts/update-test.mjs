@@ -43,15 +43,17 @@ for (const file of ['dxcompiler.dll', 'dxil.dll', 'LICENSE', 'NOTICE.md', 'docs/
   if (!existsSync(join(home, file))) throw new Error(`${file} is missing from the install folder`);
 }
 
-spawn(exe, {
-  detached: true,
-  stdio: 'ignore',
-  env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9333' },
-}).unref();
+spawn(exe, { detached: true, stdio: 'ignore' }).unref();
+mkdirSync('update-test', { recursive: true });
 
+let seen = '';
 const page = await until('the app window', 90, async () => {
-  const pages = await fetch('http://127.0.0.1:9333/json').then((r) => r.json()).catch(() => []);
-  return pages.find((p) => p.type === 'page' && !p.url.includes('splash'));
+  const pages = await fetch('http://127.0.0.1:9333/json').then((r) => r.json()).catch((e) => String(e.cause ?? e));
+  seen = JSON.stringify(pages);
+  return Array.isArray(pages) && pages.find((p) => p.type === 'page' && !p.url.includes('splash'));
+}).catch((error) => {
+  console.log('Last seen on the debugging port:', seen);
+  throw error;
 });
 const socket = new WebSocket(page.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => Object.assign(socket, { onopen: resolve, onerror: reject }));
@@ -71,7 +73,6 @@ const send = (method, params = {}) =>
   });
 const evaluate = async (expression) =>
   (await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })).result.value;
-mkdirSync('update-test', { recursive: true });
 const screenshot = async (name) => {
   const { data } = await send('Page.captureScreenshot', { format: 'png' });
   writeFileSync(join('update-test', `${name}.png`), Buffer.from(data, 'base64'));
