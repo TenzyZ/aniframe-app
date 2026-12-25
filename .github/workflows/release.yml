@@ -1,0 +1,81 @@
+name: Release
+
+# Pushing a tag such as v1.0.0 builds the signed Windows installer and puts it in a draft release.
+# Publishing the draft makes "Download update" appear in installed copies of Aniframe.
+# Steps: docs/windows-installer.md
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+jobs:
+  # Holds the signing key, so: no third-party actions, no shared caches, no write access.
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Check that the tag and the versions match
+        shell: bash
+        run: |
+          node -e '
+            const read = (f) => require("fs").readFileSync(f, "utf8");
+            const versions = [
+              JSON.parse(read("package.json")).version,
+              JSON.parse(read("src-tauri/tauri.conf.json")).version,
+              /^version = "(.+)"/m.exec(read("src-tauri/Cargo.toml"))[1],
+            ];
+            if (versions.some((v) => "v" + v !== process.env.GITHUB_REF_NAME)) {
+              throw new Error(process.env.GITHUB_REF_NAME + " does not match " + versions.join(", "));
+            }'
+
+      - run: rustup toolchain install stable --profile minimal
+      - run: npm ci
+      - run: npm test
+
+      - name: Build and sign the installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build --ci --bundles nsis --config src-tauri/tauri.release.conf.json
+
+      - name: Write latest.json, SHA-256 and notes
+        shell: bash
+        run: |
+          node .github/scripts/release-files.mjs target/release/bundle/nsis "$GITHUB_REPOSITORY"
+          cat target/release/bundle/nsis/*.sha256 >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: target/release/bundle/nsis/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Aniframe $GITHUB_REF_NAME" --notes-file release/notes.md \
+            release/*-setup.exe release/*-setup.exe.sig release/*-setup.exe.sha256 release/latest.json

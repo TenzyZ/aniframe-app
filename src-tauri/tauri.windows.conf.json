@@ -1,0 +1,20 @@
+{
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English", "Spanish", "Japanese"],
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico"
+      }
+    },
+    "resources": {
+      "dxc/dxcompiler.dll": "dxcompiler.dll",
+      "dxc/dxil.dll": "dxil.dll",
+      "../LICENSE": "LICENSE",
+      "../NOTICE.md": "NOTICE.md",
+      "../docs/mcp.md": "docs/mcp.md",
+      "../public/licenses/ZenKakuGothicNew-OFL.txt": "licenses/ZenKakuGothicNew-OFL.txt"
+    }
+  }
+}

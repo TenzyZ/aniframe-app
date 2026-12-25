@@ -1,0 +1,831 @@
+@import "tailwindcss" source("../src");
+@source "../index.html";
+
+@theme inline {
+  /* Semantic surface tokens (bg-ui-*, etc.) */
+  --color-ui-canvas-matte: var(--ui-canvas-matte);
+  --color-ui-void: var(--ui-bg-void);
+  --color-ui-panel: var(--ui-bg-panel);
+  --color-ui-header: var(--ui-bg-header);
+  --color-ui-control: var(--ui-bg-control);
+  --color-ui-control-hover: var(--ui-bg-control-hover);
+  --color-ui-control-active: var(--ui-bg-control-active);
+  --color-ui-input: var(--ui-bg-input);
+  --color-ui-elevated: var(--ui-bg-elevated);
+  --color-ui-floating: var(--ui-bg-floating);
+  --color-ui-overlay: var(--ui-bg-overlay);
+
+  /* Semantic border tokens (border-ui-*, ring-ui-*, divide-ui-*) */
+  --color-ui-subtle: var(--ui-border-subtle);
+  --color-ui-default: var(--ui-border-default);
+  --color-ui-strong: var(--ui-border-strong);
+  --color-ui-focus: var(--ui-border-focus);
+
+  /* Semantic text & icon tokens (text-ui-*, stroke-ui-*) */
+  --color-ui-primary: var(--ui-text-primary);
+  --color-ui-secondary: var(--ui-text-secondary);
+  --color-ui-muted: var(--ui-text-muted);
+  --color-ui-disabled: var(--ui-text-disabled);
+  --color-ui-icon: var(--ui-icon-default);
+  --color-ui-icon-muted: var(--ui-icon-muted);
+
+  /* Accent & semantic state tokens */
+  --color-ui-accent: var(--ui-accent);
+  --color-ui-accent-contrast: var(--ui-accent-contrast);
+  --color-ui-accent-subtle: var(--ui-accent-subtle);
+  --color-ui-accent-hover: var(--ui-accent-hover);
+  --color-ui-accent-border: var(--ui-accent-border);
+  --color-ui-danger: var(--ui-danger);
+  --color-ui-warning: var(--ui-warning);
+  --color-ui-success: var(--ui-success);
+
+  /* Geometry, density, typography & elevation */
+  --radius-ui-xs: var(--ui-radius-xs);
+  --radius-ui-sm: var(--ui-radius-sm);
+  --radius-ui-md: var(--ui-radius-md);
+  --radius-ui-lg: var(--ui-radius-lg);
+
+  --spacing-ui-gap: var(--ui-panel-gap);
+  --spacing-ui-pad: var(--ui-panel-padding);
+  --spacing-ui-control: var(--ui-control-height);
+  --spacing-ui-row: var(--ui-row-height);
+
+  --font-ui-sans: var(--ui-font-sans);
+  --font-ui-mono: var(--ui-font-mono);
+
+  --shadow-ui-floating: var(--ui-shadow-floating);
+  --shadow-ui-popover: var(--ui-shadow-popover);
+}
+
+:root {
+  color-scheme: dark;
+
+  /* Default pre-hydration semantic tokens (Animation Desk + Paper Yellow) */
+  --ui-canvas-matte: #54585c;
+  --ui-bg-void: #2e3235;
+  --ui-bg-panel: #393d40;
+  --ui-bg-header: #34373b;
+  --ui-bg-control: #404448;
+  --ui-bg-control-hover: #464a4e;
+  --ui-bg-control-active: #4c4f53;
+  --ui-bg-input: #313438;
+  --ui-bg-elevated: #44484c;
+  --ui-bg-floating: rgba(68, 72, 76, 0.96);
+  --ui-bg-overlay: rgba(8, 8, 10, 0.72);
+
+  --ui-border-subtle: rgba(255, 255, 255, 0.051);
+  --ui-border-default: rgba(255, 255, 255, 0.091);
+  --ui-border-strong: rgba(255, 255, 255, 0.166);
+  --ui-border-focus: rgba(246, 210, 95, 0.58);
+
+  --ui-text-primary: #e4e5e7;
+  --ui-text-secondary: #b8b9ba;
+  --ui-text-muted: #abacae;
+  --ui-text-disabled: #7b7d7e;
+  --ui-icon-default: #c9cbcc;
+  --ui-icon-muted: #939596;
+
+  --ui-accent: #f6d25f;
+  --ui-accent-rgb: 246, 210, 95;
+  --ui-accent-contrast: #161616;
+  --ui-accent-subtle: rgba(246, 210, 95, 0.14);
+  --ui-accent-hover: rgba(246, 210, 95, 0.22);
+  --ui-accent-border: rgba(246, 210, 95, 0.34);
+  --ui-danger: #ea6f68;
+  --ui-warning: #e1a948;
+  --ui-success: #73bb83;
+
+  --ui-radius-xs: 3px;
+  --ui-radius-sm: 4px;
+  --ui-radius-md: 5px;
+  --ui-radius-lg: 8px;
+  --ui-panel-gap: 1px;
+  --ui-panel-padding: 8px;
+  --ui-control-height: 26px;
+  --ui-row-height: 28px;
+  --ui-options-bar-height: 32px;
+  --ui-font-sans: "Zen Kaku Gothic New", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Yu Gothic", "BIZ UDPGothic", "Meiryo", "Noto Sans JP", "Noto Sans", "Ubuntu", "Cantarell", "Noto Sans CJK JP", "Liberation Sans", "Helvetica Neue", Arial, sans-serif;
+  --ui-font-mono: "Zen Kaku Gothic New", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Yu Gothic", "BIZ UDPGothic", "Meiryo", "Noto Sans JP", "Noto Sans", "Ubuntu", "Cantarell", "Noto Sans CJK JP", "Liberation Sans", "Helvetica Neue", Arial, sans-serif;
+  --ui-icon-stroke: 1.5;
+  --ui-scrollbar-size: 9px;
+  --ui-floating-opacity: 0.96;
+  --ui-shadow-floating: 0 8px 24px rgba(0, 0, 0, 0.48), 0 1px 2px rgba(0, 0, 0, 0.32);
+  --ui-shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.58), 0 2px 6px rgba(0, 0, 0, 0.36);
+
+  /* Backward-compatible legacy variable aliases */
+  --bg-canvas: var(--ui-bg-void);
+  --bg-panel: var(--ui-bg-panel);
+  --bg-hover: var(--ui-bg-control-hover);
+  --text-primary: var(--ui-text-primary);
+  --text-muted: var(--ui-text-muted);
+
+  --accent: var(--ui-accent);
+  --accent-rgb: var(--ui-accent-rgb);
+  --accent-contrast: var(--ui-accent-contrast);
+  --accent-subtle: var(--ui-accent-subtle);
+  --accent-border: var(--ui-accent-border);
+
+  --modern-accent: var(--ui-accent);
+  --modern-accent-rgb: var(--ui-accent-rgb);
+  --modern-accent-subtle: var(--ui-accent-subtle);
+  --modern-accent-border: var(--ui-accent-border);
+  --modern-accent-hover: var(--ui-accent-hover);
+  --modern-accent-glow: transparent;
+  --modern-bg-base: var(--ui-bg-void);
+  --modern-bg-surface: var(--ui-bg-panel);
+  --modern-bg-elevated: var(--ui-bg-elevated);
+  --modern-bg-input: var(--ui-bg-input);
+  --modern-border: var(--ui-border-subtle);
+}
+
+:root[data-color-scheme="light"] {
+  color-scheme: light;
+}
+
+:root[lang="ja"] body,
+:root[lang="ja"] #root {
+  line-height: 1.45;
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  html {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    font-size: 16px;
+  }
+
+  body,
+  #root {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: var(--ui-bg-void);
+    color: var(--ui-text-primary);
+    font-family: var(--ui-font-sans);
+    font-size: 12px;
+    line-height: 1.35;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    touch-action: none;
+    -webkit-touch-callout: none;
+  }
+
+  canvas {
+    touch-action: none;
+    -webkit-touch-callout: none;
+  }
+}
+
+.no-scrollbar,
+:root .no-scrollbar,
+:root[data-scrollbar-size] .no-scrollbar {
+  scrollbar-width: none !important;
+  -ms-overflow-style: none !important;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+
+/* Zero-rerender canvas pointer isolation during workspace drags, resizers, sliders & scrollbars */
+:root[data-workspace-interacting="true"] [data-testid="canvas-interaction-surface"] {
+  pointer-events: none !important;
+}
+
+/* Pen-display ergonomic scrollbars driven by --ui-scrollbar-size.
+   Scope standard scrollbar-width/color to engines without ::-webkit-scrollbar
+   (e.g. Firefox) so Chromium/WebView2 uses our custom --ui-scrollbar-size rules
+   and never draws native Win32 arrow scrollbars over compact UI strips. */
+@supports not selector(::-webkit-scrollbar) {
+  *:not(.no-scrollbar) {
+    scrollbar-width: thin;
+    scrollbar-color: var(--ui-border-strong) transparent;
+  }
+
+  :root[data-scrollbar-size="tablet"] *:not(.no-scrollbar),
+  :root[data-scrollbar-size="large"] *:not(.no-scrollbar) {
+    scrollbar-width: auto;
+  }
+}
+
+::-webkit-scrollbar {
+  width: var(--ui-scrollbar-size, 9px);
+  height: var(--ui-scrollbar-size, 9px);
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-track:hover {
+  background: var(--ui-bg-input);
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: var(--ui-border-strong);
+  background-clip: padding-box;
+  border: 2px solid transparent;
+  border-radius: 9999px;
+  min-height: 28px;
+  min-width: 28px;
+}
+
+:root[data-scrollbar-size="slim"] ::-webkit-scrollbar-thumb {
+  border-width: 1px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--ui-text-muted);
+}
+
+::-webkit-scrollbar-thumb:active {
+  background-color: var(--ui-accent);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Minimalist range sliders */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+  height: 16px;
+  accent-color: var(--ui-accent);
+}
+
+input[type="range"]:focus {
+  outline: none;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 3px;
+  background: var(--ui-bg-control-hover);
+  border: none;
+  border-radius: 9999px;
+}
+
+input[type="range"]::-moz-range-track {
+  height: 3px;
+  background: var(--ui-bg-control-hover);
+  border: none;
+  border-radius: 9999px;
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 10px;
+  height: 10px;
+  background: var(--ui-accent);
+  border: none;
+  border-radius: 9999px;
+  margin-top: -3.5px;
+  transition: transform 0.1s ease;
+}
+
+input[type="range"]:hover::-webkit-slider-thumb {
+  transform: scale(1.18);
+}
+
+input[type="range"]::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  background: var(--ui-accent);
+  border: none;
+  border-radius: 9999px;
+  transition: transform 0.1s ease;
+}
+
+input[type="range"]:hover::-moz-range-thumb {
+  transform: scale(1.18);
+}
+
+input[type="checkbox"] {
+  accent-color: var(--ui-accent);
+}
+
+@layer base {
+  /* Minimalist inputs & selects */
+  input[type="text"],
+  input[type="number"],
+  select,
+  textarea {
+    background-color: var(--ui-bg-input);
+    color: var(--ui-text-primary);
+    border: none;
+    border-radius: var(--ui-radius-sm);
+    outline: none;
+    touch-action: none;
+  }
+
+  input[type="text"],
+  input[type="number"],
+  textarea {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  input[type="text"]:focus,
+  input[type="number"]:focus,
+  select:focus,
+  textarea:focus {
+    box-shadow: 0 0 0 1px var(--ui-border-focus);
+  }
+}
+
+/* Pro Controls utility surfaces & stroke normalization */
+.ui-checker-alpha {
+  background-color: var(--ui-bg-input);
+  background-image:
+    linear-gradient(45deg, var(--ui-border-default) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--ui-border-default) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--ui-border-default) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--ui-border-default) 75%);
+  background-size: 8px 8px;
+  background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+}
+
+/* Calibrated micro-checkerboard for layer thumbnails across Dark, OLED, 18% Grey & Light */
+.ui-layer-thumb-checker {
+  background-color: var(--ui-bg-input);
+  background-image:
+    linear-gradient(45deg, var(--ui-border-subtle) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--ui-border-subtle) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--ui-border-subtle) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--ui-border-subtle) 75%);
+  background-size: 6px 6px;
+  background-position: 0 0, 0 3px, 3px -3px, -3px 0;
+}
+
+.ui-icon-stroke svg[stroke] {
+  stroke-width: var(--ui-icon-stroke, 1.5);
+}
+
+.ui-no-spin::-webkit-inner-spin-button,
+.ui-no-spin::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.ui-no-spin {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+/* Density-driven Contextual Tool Options Bar height (30px / 32px / 34px) */
+:root[data-density="compact"] {
+  --ui-options-bar-height: 30px;
+}
+
+:root[data-density="balanced"] {
+  --ui-options-bar-height: 32px;
+}
+
+:root[data-density="comfortable"] {
+  --ui-options-bar-height: 34px;
+}
+
+/* ========================================================================== */
+/* Docks resize independently of the window, including on tablet layouts. */
+.tool-strip {
+  container: tools / size;
+}
+
+@container tools (min-width: 74px) and (max-height: 580px) {
+  .tool-group-heading {
+    margin-top: 0;
+    padding-block: 0;
+  }
+
+  .tool-strip-item {
+    height: 28px;
+  }
+}
+
+@container timeline (max-width: 779px) {
+  .timeline-views button > .truncate {
+    display: none;
+  }
+
+  .timeline-views button {
+    padding-inline: 5px;
+  }
+}
+
+.welcome-start {
+  min-height: clamp(210px, min(44cqw, 34vh), 320px);
+  padding: 20px clamp(16px, 7cqw, 112px);
+}
+
+/* Fan the paper out behind Inky without cropping the pencil at wide aspect ratios. */
+.welcome-start::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: 15% -15% -70% 54%;
+  border-radius: min(8cqw, 60px);
+  transform-origin: top left;
+  transform: rotate(-11deg);
+  background: linear-gradient(130deg, #ffe974, #ffbf2b);
+  box-shadow: -1.6cqw -1.3cqw #ff86a1, -3.2cqw -2.6cqw #69e7c8;
+}
+
+.app-root-container :is(button, a, input, select, [tabindex]):focus-visible {
+  outline: 2px solid var(--ui-border-focus);
+  outline-offset: -2px;
+}
+
+/* Container Chrome Modes (flat | hairline | islands) via data-chrome-style   */
+/* ========================================================================== */
+
+/* 1. FLAT: Classic seamless edge-to-edge panels separated by minimal 1px seams */
+:root[data-chrome-style="flat"] .app-root-container,
+:root[data-chrome-style="flat"] [data-chrome-workspace-frame="true"],
+:root[data-chrome-style="flat"] [data-testid="dock-workspace"],
+:root[data-chrome-style="flat"] [data-testid="left-dock-zone"],
+:root[data-chrome-style="flat"] [data-testid="right-dock-zone"] {
+  gap: 0;
+}
+
+:root[data-chrome-style="flat"] [data-testid="dock-workspace"] {
+  background-color: var(--ui-bg-panel);
+}
+
+:root[data-chrome-style="flat"] [data-testid^="dock-column-"] {
+  border-color: var(--ui-border-subtle);
+  background-color: var(--ui-bg-panel);
+}
+
+:root[data-chrome-style="flat"] [data-dock-col-collapse-bar="true"],
+:root[data-chrome-style="flat"] [data-dock-group-header="true"],
+:root[data-chrome-style="flat"] [data-chrome-bar] {
+  border-color: var(--ui-border-subtle);
+}
+
+:root[data-chrome-style="flat"] [data-dock-group-splitter="true"],
+:root[data-chrome-style="flat"] [data-bottom-dock-splitter="true"] {
+  height: 3px;
+}
+
+:root[data-chrome-style="flat"] [data-dock-group-splitter="true"] .dock-hsplit-line,
+:root[data-chrome-style="flat"] [data-bottom-dock-splitter="true"] .dock-hsplit-line {
+  height: 1px;
+}
+
+:root[data-chrome-style="flat"] [data-dock-cell-splitter="true"] {
+  width: 3px;
+}
+
+:root[data-chrome-style="flat"] [data-dock-cell-splitter="true"] .dock-vsplit-line {
+  width: 1px;
+}
+
+:root[data-chrome-style="flat"] [data-testid="bottom-dock-zone"] {
+  border-color: var(--ui-border-subtle);
+  background-color: var(--ui-bg-panel);
+}
+
+:root[data-chrome-style="flat"] [data-chrome-floating="true"] {
+  border-color: var(--ui-border-subtle);
+}
+
+/* 2. HAIRLINE (default refined): Crisp machined 1px borders + tonal step */
+:root[data-chrome-style="hairline"] [data-chrome-bar="header"],
+:root[data-chrome-style="hairline"] [data-chrome-bar="options"],
+:root[data-chrome-style="hairline"] [data-chrome-bar="tabs"] {
+  border-bottom-color: var(--ui-border-default);
+}
+
+:root[data-chrome-style="hairline"] [data-chrome-bar="status"] {
+  border-top-color: var(--ui-border-default);
+}
+
+:root[data-chrome-style="hairline"] [data-testid^="dock-column-"],
+:root[data-chrome-style="hairline"] [data-testid="bottom-dock-zone"] {
+  border-color: var(--ui-border-default);
+}
+
+:root[data-chrome-style="hairline"] [data-dock-group-header="true"] {
+  border-bottom-color: var(--ui-border-default);
+}
+
+:root[data-chrome-style="hairline"] [data-dock-group-splitter="true"] .dock-hsplit-line,
+:root[data-chrome-style="hairline"] [data-bottom-dock-splitter="true"] .dock-hsplit-line {
+  height: 1px;
+  background-color: var(--ui-border-default);
+}
+
+:root[data-chrome-style="hairline"] [data-dock-group-splitter="true"]:not([data-locked="true"]):hover .dock-hsplit-line,
+:root[data-chrome-style="hairline"] [data-dock-group-splitter="true"][data-active="true"] .dock-hsplit-line,
+:root[data-chrome-style="hairline"] [data-bottom-dock-splitter="true"]:not([data-locked="true"]):hover .dock-hsplit-line,
+:root[data-chrome-style="hairline"] [data-bottom-dock-splitter="true"][data-active="true"] .dock-hsplit-line {
+  height: 2px;
+  background-color: var(--ui-accent-border);
+}
+
+:root[data-chrome-style="hairline"] [data-dock-cell-splitter="true"] .dock-vsplit-line {
+  width: 1px;
+  background-color: var(--ui-border-default);
+}
+
+:root[data-chrome-style="hairline"] [data-dock-cell-splitter="true"]:not([data-locked="true"]):hover .dock-vsplit-line,
+:root[data-chrome-style="hairline"] [data-dock-cell-splitter="true"][data-active="true"] .dock-vsplit-line {
+  width: 2px;
+  background-color: var(--ui-accent-border);
+}
+
+/* 3. ISLANDS (Atelier signature): Detached rounded islands over continuous canvas matte */
+:root[data-chrome-style="islands"] .app-root-container,
+:root[data-chrome-style="islands"] [data-chrome-workspace-frame="true"] {
+  gap: 0;
+  background-color: var(--ui-canvas-matte);
+}
+
+:root[data-chrome-style="islands"] [data-chrome-bar="header"],
+:root[data-chrome-style="islands"] [data-chrome-bar="options"] {
+  border-bottom-color: var(--ui-border-default);
+}
+
+:root[data-chrome-style="islands"] [data-testid="dock-workspace"] {
+  background-color: var(--ui-canvas-matte);
+  gap: var(--ui-panel-gap, 6px);
+  padding: var(--ui-panel-gap, 6px);
+}
+
+:root[data-chrome-style="islands"] [data-testid="left-dock-zone"],
+:root[data-chrome-style="islands"] [data-testid="right-dock-zone"] {
+  gap: var(--ui-panel-gap, 6px);
+}
+
+:root[data-chrome-style="islands"] [data-testid^="dock-column-"][data-collapsed="false"] {
+  border: none;
+  background-color: transparent;
+  overflow: visible;
+}
+
+:root[data-chrome-style="islands"] [data-testid^="dock-column-"][data-collapsed="true"] {
+  border-radius: var(--ui-radius-md);
+  border: 1px solid var(--ui-border-default);
+  background-color: var(--ui-bg-header);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+}
+
+:root[data-chrome-style="islands"] [data-dock-col-collapse-bar="true"] {
+  border-radius: var(--ui-radius-sm);
+  border: 1px solid var(--ui-border-subtle);
+  margin-bottom: var(--ui-panel-gap, 6px);
+}
+
+:root[data-chrome-style="islands"] [data-dock-col-groups="true"] {
+  overflow: visible;
+}
+
+:root[data-chrome-style="islands"] [data-testid^="dock-group-"]:not([data-split-row="true"]),
+:root[data-chrome-style="islands"] [data-testid^="dock-cell-"],
+:root[data-chrome-style="islands"] [data-testid="bottom-dock-zone"] {
+  border-radius: var(--ui-radius-md);
+  border: 1px solid var(--ui-border-default);
+  overflow: hidden;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+}
+
+:root[data-chrome-style="islands"] [data-testid^="dock-group-"][data-split-row="true"] {
+  border: none;
+  background-color: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+
+:root[data-chrome-style="islands"] [data-testid="bottom-dock-zone"][data-collapsed="false"] {
+  border: none;
+  background-color: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+
+:root[data-chrome-style="islands"] [data-dock-cell-splitter="true"] {
+  width: var(--ui-panel-gap, 6px);
+  min-width: 6px;
+  background-color: transparent;
+}
+
+:root[data-chrome-style="islands"] [data-dock-cell-splitter="true"] .dock-vsplit-line {
+  height: 28%;
+  min-height: 24px;
+  width: 2px;
+  background-color: transparent;
+}
+
+:root[data-chrome-style="islands"] [data-dock-cell-splitter="true"]:not([data-locked="true"]):hover .dock-vsplit-line,
+:root[data-chrome-style="islands"] [data-dock-cell-splitter="true"][data-active="true"] .dock-vsplit-line {
+  height: 68%;
+  background-color: var(--ui-accent-border);
+}
+
+:root[data-chrome-style="islands"] [data-dock-group-header="true"] {
+  border-bottom-color: var(--ui-border-subtle);
+}
+
+/* Effortless grab handles spanning the island gaps */
+:root[data-chrome-style="islands"] [data-dock-group-splitter="true"],
+:root[data-chrome-style="islands"] [data-bottom-dock-splitter="true"] {
+  height: var(--ui-panel-gap, 6px);
+  min-height: 6px;
+  background-color: transparent;
+}
+
+:root[data-chrome-style="islands"] [data-dock-group-splitter="true"] .dock-hsplit-line,
+:root[data-chrome-style="islands"] [data-bottom-dock-splitter="true"] .dock-hsplit-line {
+  width: 28%;
+  min-width: 24px;
+  height: 2px;
+  background-color: transparent;
+}
+
+:root[data-chrome-style="islands"] [data-dock-group-splitter="true"]:not([data-locked="true"]):hover .dock-hsplit-line,
+:root[data-chrome-style="islands"] [data-dock-group-splitter="true"][data-active="true"] .dock-hsplit-line,
+:root[data-chrome-style="islands"] [data-bottom-dock-splitter="true"]:not([data-locked="true"]):hover .dock-hsplit-line,
+:root[data-chrome-style="islands"] [data-bottom-dock-splitter="true"][data-active="true"] .dock-hsplit-line {
+  width: 68%;
+  background-color: var(--ui-accent-border);
+}
+
+:root[data-chrome-style="islands"] [data-dock-col-splitter="left"] {
+  width: max(8px, calc(var(--ui-panel-gap, 6px) + 4px));
+  right: calc(var(--ui-panel-gap, 6px) * -0.5 - 4px);
+}
+
+:root[data-chrome-style="islands"] [data-dock-col-splitter="right"] {
+  width: max(8px, calc(var(--ui-panel-gap, 6px) + 4px));
+  left: calc(var(--ui-panel-gap, 6px) * -0.5 - 4px);
+}
+
+:root[data-chrome-style="islands"] [data-dock-col-splitter] .dock-vsplit-line {
+  height: 36%;
+  min-height: 32px;
+}
+
+:root[data-chrome-style="islands"] [data-dock-col-splitter]:hover .dock-vsplit-line,
+:root[data-chrome-style="islands"] [data-dock-col-splitter][data-active="true"] .dock-vsplit-line {
+  height: 76%;
+}
+
+:root[data-chrome-style="islands"] [data-testid="canvas-center-column"] {
+  gap: var(--ui-panel-gap, 6px);
+  background-color: var(--ui-canvas-matte);
+}
+
+:root[data-chrome-style="islands"] [data-chrome-bar="tabs"],
+:root[data-chrome-style="islands"] [data-chrome-bar="status"] {
+  border-radius: var(--ui-radius-md);
+  border: 1px solid var(--ui-border-default);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+:root[data-chrome-style="islands"] [data-chrome-canvas-stage="true"] {
+  border-radius: var(--ui-radius-md);
+}
+
+:root[data-chrome-style="islands"] [data-chrome-floating="true"] {
+  border-radius: var(--ui-radius-lg);
+}
+
+/* Focus Mode (Tab): true edge-to-edge full-bleed canvas across all chrome styles */
+.app-root-container[data-focus-mode="true"] {
+  gap: 0;
+}
+
+:root[data-chrome-style="islands"] [data-testid="dock-workspace"][data-palettes-hidden="true"] {
+  padding: 0;
+  gap: 0;
+}
+
+:root[data-chrome-style="islands"] [data-testid="dock-workspace"][data-palettes-hidden="true"] [data-chrome-canvas-stage="true"] {
+  border-radius: 0;
+}
+
+/* ========================================================================== */
+/* Hybrid Native DX12 + Transparent WebView2 Viewport Cutout                  */
+/* ========================================================================== */
+/* When the native Windows DirectComposition DX12 canvas is active beneath    */
+/* WebView2, punch a clean RGBA(0,0,0,0) cutout strictly through the canvas   */
+/* ancestor chain while keeping every UI panel, dock, seam, and rounded       */
+/* island corner completely opaque so desktop wallpaper never leaks through.  */
+:root[data-native-canvas="true"],
+:root[data-native-canvas="true"] body,
+:root[data-native-canvas="true"] #root,
+:root[data-native-canvas="true"] .app-root-container,
+:root[data-native-canvas="true"] [data-chrome-workspace-frame="true"],
+:root[data-native-canvas="true"] [data-testid="dock-workspace"],
+:root[data-native-canvas="true"] [data-testid="canvas-center-column"],
+:root[data-native-canvas="true"] [data-testid="canvas-stage-region"],
+:root[data-native-canvas="true"] [data-chrome-canvas-stage="true"],
+:root[data-native-canvas="true"] main.canvas-viewport {
+  background-color: transparent !important;
+}
+
+/* Keep left/right dock zones and surrounding seams opaque outside the cutout */
+:root[data-native-canvas="true"] [data-testid="left-dock-zone"],
+:root[data-native-canvas="true"] [data-testid="right-dock-zone"] {
+  background-color: var(--ui-bg-void);
+}
+
+:root[data-native-canvas="true"] [data-chrome-bar="header"] {
+  box-shadow: 0 2px 0 0 var(--ui-bg-void);
+}
+
+:root[data-native-canvas="true"] [data-testid="dock-workspace"] {
+  box-shadow: 0 0 0 16px var(--ui-bg-void);
+}
+
+:root[data-native-canvas="true"] [data-testid="canvas-center-column"] {
+  box-shadow: 0 0 0 16px var(--ui-bg-void);
+}
+
+:root[data-native-canvas="true"] [data-chrome-canvas-stage="true"] {
+  box-shadow: 0 0 0 16px var(--ui-bg-void);
+}
+
+/* Islands chrome: seal 6px inter-island gaps and rounded stage corners with matte */
+:root[data-native-canvas="true"][data-chrome-style="islands"] [data-testid="left-dock-zone"],
+:root[data-native-canvas="true"][data-chrome-style="islands"] [data-testid="right-dock-zone"] {
+  background-color: var(--ui-canvas-matte);
+  box-shadow: 0 0 0 16px var(--ui-canvas-matte);
+}
+
+:root[data-native-canvas="true"][data-chrome-style="islands"] [data-testid="dock-workspace"],
+:root[data-native-canvas="true"][data-chrome-style="islands"] [data-testid="canvas-center-column"],
+:root[data-native-canvas="true"][data-chrome-style="islands"] [data-chrome-canvas-stage="true"] {
+  box-shadow: 0 0 0 20px var(--ui-canvas-matte);
+}
+
+/* Disable CSS backdrop-filter on floating overlays over the transparent WebView2
+ * cutout when the native DX12 DirectComposition canvas is active. Chromium cannot
+ * sample the separate DX12 swapchain behind WebView2 (backdrop-filter only blurs
+ * empty RGBA(0,0,0,0) cutout pixels) and DComp backdrop-filter render passes over
+ * transparent surfaces trigger Windows DWM / SkiaOutputDeviceDComp composition bugs. */
+:root[data-native-canvas="true"] [data-native-occluder="true"],
+:root[data-native-canvas="true"] [data-chrome-floating="true"],
+:root[data-native-canvas="true"] [data-testid="quick-brush-panel"],
+:root[data-native-canvas="true"] [data-testid="text-editor-overlay"],
+:root[data-native-canvas="true"] main.canvas-viewport [class*="backdrop-blur"],
+:root[data-native-canvas="true"] [role="dialog"][class*="backdrop-blur"],
+:root[data-native-canvas="true"] [aria-modal="true"] [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Search Commands palette smooth entrance */
+@keyframes search-commands-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes search-commands-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.search-commands-backdrop-enter {
+  animation: search-commands-backdrop-in 110ms ease-out both;
+}
+
+.search-commands-enter {
+  transform-origin: top center;
+  animation: search-commands-panel-in 135ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .search-commands-backdrop-enter,
+  .search-commands-enter {
+    animation: none !important;
+  }
+}

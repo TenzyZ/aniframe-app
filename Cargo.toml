@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ink-engine",
+    "src-tauri",
+]
+default-members = [
+    "crates/ink-engine",
+    "src-tauri",
+]
+
+# Fast dev builds with near-release runtime speed for wgpu/image/compression deps
+# Line-tables-only debuginfo keeps exact file:line panics while cutting PDB size and link time ~3x.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = 0
+
+[profile.dev.package.ink-engine]
+opt-level = 3
+debug = "line-tables-only"
+debug-assertions = false
+overflow-checks = false
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+# Keep unwind enabled in release so `std::panic::catch_unwind` boundaries in `ink-engine`,
+# `native_engine`, `tablet_input`, and `os_hotkeys` actually catch panics instead of hard-aborting.
+panic = "unwind"
+strip = true

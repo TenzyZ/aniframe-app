@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Aniframe</title>
+    <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #54585c;
+        user-select: none;
+        -webkit-user-select: none;
+        cursor: default;
+      }
+
+      .splash-root {
+        position: relative;
+        width: 100vw;
+        height: 100vh;
+        background: #54585c;
+        color: #f0f1f2;
+        font-family: "Zen Kaku Gothic New", "Segoe UI", -apple-system, BlinkMacSystemFont, "Noto Sans", "Ubuntu", "Cantarell", "Noto Sans CJK JP", "Liberation Sans", system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        opacity: 1;
+        transition: opacity 90ms ease;
+        will-change: opacity;
+      }
+
+      .splash-root.is-fading {
+        opacity: 0;
+      }
+
+      .splash-art {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+      }
+
+      .splash-brand {
+        position: absolute;
+        left: 40px;
+        top: 40px;
+      }
+
+      .splash-brand img {
+        display: block;
+        width: 68px;
+        height: 68px;
+      }
+
+      .splash-name {
+        margin-top: 14px;
+        font-size: 40px;
+        font-weight: 700;
+        line-height: 1;
+      }
+
+      .splash-foot {
+        position: absolute;
+        left: 40px;
+        bottom: 30px;
+        width: 230px;
+      }
+
+      .splash-status {
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1.3;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .splash-legal {
+        margin-top: 10px;
+        font-size: 11px;
+        line-height: 1.5;
+        color: #d9dbdd;
+      }
+
+      .splash-progress-track {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 5px;
+        background: #2f3134;
+        overflow: hidden;
+      }
+
+      .splash-progress-fill {
+        height: 100%;
+        width: 20%;
+        background: #f4d35e;
+        transition: width 220ms ease;
+        will-change: width;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="splash-root" class="splash-root">
+      <!-- Three sheets of animation paper: the drawing before, the drawing after, and the one on top. -->
+      <svg class="splash-art" viewBox="0 0 720 430" preserveAspectRatio="xMaxYMid slice" aria-hidden="true">
+        <g transform="rotate(-9 480 440)">
+          <rect x="304" y="66" width="440" height="330" rx="4" fill="#a3d0a5" />
+        </g>
+        <g transform="rotate(-3 480 440)">
+          <rect x="304" y="66" width="440" height="330" rx="4" fill="#f2a7ba" />
+        </g>
+        <g transform="rotate(3 480 440)">
+          <rect x="304" y="66" width="440" height="330" rx="4" fill="#ffffff" />
+          <g transform="translate(318 92) scale(1.06)" fill="none" stroke-linejoin="round" stroke-linecap="round">
+            <path d="M20 170.500H350" stroke="#c9ced3" stroke-width="1.200" />
+            <path d="M62 150C56 128 70 112 84 108C78 100 74 95 72 88C82 92 92 97 102 99C120 95 146 95 162 100C172 97 182 92 192 89C190 97 186 103 180 109C196 116 206 132 200 151C208 158 212 164 213 170C202 170 194 167 186 163C158 170 106 170 78 163C70 167 62 170 50 169C52 163 56 156 62 150Z" stroke="#e39aae" stroke-width="1.600" />
+            <path d="M216 132C212 110 222 88 236 78C230 70 227 62 227 53C237 58 244 66 250 72C264 68 280 70 290 77C297 71 306 66 316 65C314 75 308 82 301 88C308 104 306 126 298 140C305 147 309 155 310 164C300 161 293 155 287 150C270 156 246 155 232 148C225 155 217 160 206 163C207 152 211 140 216 132Z" stroke="#86bf8c" stroke-width="1.600" />
+            <path d="M128 118C122 92 132 62 146 46C140 38 137 30 138 20C147 26 153 34 158 40C170 34 184 36 194 42C200 36 208 30 219 27C218 37 213 45 207 51C214 72 208 104 196 124C202 132 204 142 202 152C193 147 187 140 182 133C168 138 152 136 143 130C136 137 128 143 118 146C118 135 122 126 128 118Z" stroke="#191919" stroke-width="3" />
+            <path d="M150 64c8 5 34 6 50 0M146 112c14 6 34 6 48-1" stroke="#191919" stroke-width="1.800" />
+          </g>
+          <g fill="#54585c">
+            <rect x="452" y="354" width="42" height="26" rx="7" />
+            <circle cx="524" cy="367" r="17" />
+            <rect x="554" y="354" width="42" height="26" rx="7" />
+          </g>
+        </g>
+      </svg>
+      <div class="splash-brand">
+        <img src="/app-icon.png" alt="" />
+        <div class="splash-name">Aniframe</div>
+      </div>
+      <div class="splash-foot">
+        <div id="splash-status" class="splash-status">Starting graphics engine...</div>
+        <div class="splash-legal">
+          Version <span id="splash-version"></span><br />
+          Free under GPL-3.0.
+        </div>
+      </div>
+      <div class="splash-progress-track">
+        <div id="splash-progress-fill" class="splash-progress-fill"></div>
+      </div>
+    </div>
+    <script type="module" src="/src/splash.ts"></script>
+  </body>
+</html>
